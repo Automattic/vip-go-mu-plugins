@@ -444,12 +444,12 @@ add_action( 'wp_login', 'wpcom_vip_login_limiter_on_success' );
  * @return bool
  */
 function _vip_is_restricted_account( WP_User $user ) {
-	// Accounts named admin can still log in by email, unless admin is the machine account's login.
-	if ( 'admin' === _vip_login_limit_username( $user->user_login ) ) {
-		return 'admin' === strtolower( WPCOM_VIP_MACHINE_USER_LOGIN );
+	if ( ! wpcom_vip_is_restricted_username( $user->user_login ) ) {
+		return false;
 	}
 
-	return wpcom_vip_is_restricted_username( $user->user_login );
+	// Accounts named admin can still log in by email, unless admin is the machine account's login.
+	return 'admin' !== _vip_login_limit_username( $user->user_login ) || 'admin' === strtolower( WPCOM_VIP_MACHINE_USER_LOGIN );
 }
 
 function wpcom_vip_limit_logins_for_restricted_usernames( $user, $username ) {
