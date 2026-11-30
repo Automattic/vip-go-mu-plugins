@@ -31,23 +31,12 @@ const ACTIVE_INTEGRATION_OPTIONAL_KEYS = [
 ];
 
 /**
- * On unless the site defines `VIP_GENERIC_INTEGRATIONS_DISABLED` as true.
- */
-function generic_integrations_enabled(): bool {
-	return ! ( defined( 'VIP_GENERIC_INTEGRATIONS_DISABLED' ) && true === constant( 'VIP_GENERIC_INTEGRATIONS_DISABLED' ) );
-}
-
-/**
  * Registers a GenericIntegration for each valid entry in the mapping. A slug that's already
  * registered keeps its own class.
  *
  * @param Integrations $integrations Where to register them.
  */
 function register_generic_integrations( Integrations $integrations ): void {
-	if ( ! generic_integrations_enabled() ) {
-		return;
-	}
-
 	foreach ( get_active_integrations_mapping() as $slug => $entry ) {
 		if ( null !== $integrations->get_integration( $slug ) ) {
 			continue;

@@ -78,22 +78,6 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 		return $dir;
 	}
 
-	public function test__is_on_by_default(): void {
-		$this->assertTrue( generic_integrations_enabled() );
-	}
-
-	public function test__is_off_when_the_disabled_constant_is_true(): void {
-		Constant_Mocker::define( 'VIP_GENERIC_INTEGRATIONS_DISABLED', true );
-
-		$this->assertFalse( generic_integrations_enabled() );
-	}
-
-	public function test__stays_on_when_the_disabled_constant_is_not_true(): void {
-		Constant_Mocker::define( 'VIP_GENERIC_INTEGRATIONS_DISABLED', false );
-
-		$this->assertTrue( generic_integrations_enabled() );
-	}
-
 	public function test__register_registers_nothing_without_a_mapping(): void {
 		Constant_Mocker::define( 'WPVIP_INTEGRATIONS_CONFIG_DIR', $this->temp_dir() );
 		$integrations = new Integrations();
@@ -102,24 +86,6 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 
 		$this->assertSame( [], $integrations->get_all_integrations() );
 		$this->assertSame( [], $this->warnings );
-	}
-
-	public function test__register_reads_nothing_and_registers_nothing_when_disabled(): void {
-		Constant_Mocker::define( 'VIP_GENERIC_INTEGRATIONS_DISABLED', true );
-		$read = false;
-		add_filter( 'vip_integrations_pre_load_active_integrations', function () use ( &$read ) {
-			$read = true;
-			return [
-				'format'       => 1,
-				'integrations' => [ 'acme-sync' => $this->entry() ],
-			];
-		} );
-		$integrations = new Integrations();
-
-		register_generic_integrations( $integrations );
-
-		$this->assertFalse( $read );
-		$this->assertSame( [], $integrations->get_all_integrations() );
 	}
 
 	public function test__register_registers_each_entry(): void {
