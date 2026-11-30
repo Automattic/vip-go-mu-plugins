@@ -21,6 +21,7 @@ class Attendant {
 	private function __construct() {
 		// Security Enhancements
 		add_filter( 'authenticate', [ $this, 'prevent_login' ], 30, 2 );
+		add_filter( 'vip_is_restricted_account', [ $this, 'restrict_owner_account' ], 10, 2 );
 		add_filter( 'wp_is_application_passwords_available_for_user', [ $this, 'disable_application_passwords' ], 15, 2 );
 		add_filter( 'map_meta_cap', [ $this, 'modify_user_capabilities' ], PHP_INT_MAX, 4 );
 		// using the internal filter for 2FA.
@@ -217,6 +218,17 @@ class Attendant {
 		}
 
 		return $user;
+	}
+
+	/**
+	 * Also refuse this owner account's login cookies, such as from single sign-on, which skips `authenticate`.
+	 *
+	 * @param bool    $is_restricted Whether the account is refused.
+	 * @param WP_User $user          The account.
+	 * @return bool
+	 */
+	public function restrict_owner_account( $is_restricted, $user ) {
+		return $is_restricted || $this->get_org_owner_details()['login'] === $user->user_login;
 	}
 
 	/**

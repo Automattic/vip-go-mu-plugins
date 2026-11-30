@@ -444,12 +444,19 @@ add_action( 'wp_login', 'wpcom_vip_login_limiter_on_success' );
  * @return bool
  */
 function _vip_is_restricted_account( WP_User $user ) {
-	if ( ! wpcom_vip_is_restricted_username( $user->user_login ) ) {
-		return false;
-	}
-
 	// Accounts named admin can still log in by email, unless admin is the machine account's login.
-	return 'admin' !== _vip_login_limit_username( $user->user_login ) || 'admin' === strtolower( WPCOM_VIP_MACHINE_USER_LOGIN );
+	$is_restricted = wpcom_vip_is_restricted_username( $user->user_login )
+		&& ( 'admin' !== _vip_login_limit_username( $user->user_login ) || 'admin' === strtolower( WPCOM_VIP_MACHINE_USER_LOGIN ) );
+
+	/**
+	 * Filters whether an account is refused logins and login cookies.
+	 *
+	 * @internal For VIP's own accounts, such as the Jetpack connection owner.
+	 *
+	 * @param bool    $is_restricted Whether the account is refused.
+	 * @param WP_User $user          The account.
+	 */
+	return (bool) apply_filters( 'vip_is_restricted_account', $is_restricted, $user );
 }
 
 function wpcom_vip_limit_logins_for_restricted_usernames( $user, $username ) {

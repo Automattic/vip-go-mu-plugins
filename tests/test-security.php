@@ -75,19 +75,20 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 
 	public function data_restricted_account_login_cookie(): array {
 		return [
-			'set at login'     => [ 'set' ],
-			'used from before' => [ 'used' ],
+			'machine user, set at login'             => [ WPCOM_VIP_MACHINE_USER_LOGIN, WPCOM_VIP_MACHINE_USER_EMAIL, 'set' ],
+			'machine user, used from before'         => [ WPCOM_VIP_MACHINE_USER_LOGIN, WPCOM_VIP_MACHINE_USER_EMAIL, 'used' ],
+			'Jetpack connection owner, set at login' => [ 'wpvip-jetpack-connection-owner', 'vip-jetpack-owner@example.com', 'set' ],
 		];
 	}
 
 	/**
-	 * The machine account's login cookies are refused when they're set and when they're used, and its sessions end.
+	 * Restricted accounts' login cookies are refused when they're set and when they're used, and their sessions end.
 	 *
 	 * @dataProvider data_restricted_account_login_cookie
 	 */
-	public function test__restricted_account_login_cookie_refused( string $when ) {
-		$this->set_up_restricted_account( WPCOM_VIP_MACHINE_USER_LOGIN, WPCOM_VIP_MACHINE_USER_EMAIL );
-		$user_id = username_exists( WPCOM_VIP_MACHINE_USER_LOGIN );
+	public function test__restricted_account_login_cookie_refused( string $user_login, string $user_email, string $when ) {
+		$this->set_up_restricted_account( $user_login, $user_email );
+		$user_id = username_exists( $user_login );
 		$manager = WP_Session_Tokens::get_instance( $user_id );
 		$cookie  = wp_generate_auth_cookie( $user_id, time() + HOUR_IN_SECONDS, 'auth', $manager->create( time() + HOUR_IN_SECONDS ) );
 		// The WP test suite blocks auth cookies for every test.
