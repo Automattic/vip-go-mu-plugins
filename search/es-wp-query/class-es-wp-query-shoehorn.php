@@ -116,12 +116,12 @@ add_action( 'pre_get_posts', 'es_wp_query_shoehorn', 1000 );
 class ES_WP_Query_Shoehorn {
 
 	/**
-	 * Keeps track of a hash of the query arguments.
+	 * Keeps track of the query object's ID.
 	 *
 	 * @access private
-	 * @var string
+	 * @var int
 	 */
-	private $hash;
+	private $query_id;
 
 	/**
 	 * Whether to execute the found_posts query or not.
@@ -172,7 +172,7 @@ class ES_WP_Query_Shoehorn {
 	 * @access public
 	 */
 	public function __construct( &$query, &$es_query, $query_args ) {
-		$this->hash           = spl_object_hash( $query );
+		$this->query_id       = spl_object_id( $query );
 		$this->posts_per_page = $es_query->get( 'posts_per_page' );
 
 		if ( $query->get( 'no_found_rows' ) || -1 === intval( $query->get( 'posts_per_page' ) ) || true === $query->get( 'nopaging' ) ) {
@@ -212,7 +212,7 @@ class ES_WP_Query_Shoehorn {
 	 * @return string
 	 */
 	public function filter__found_posts_query( $sql, $query ) {
-		if ( spl_object_hash( $query ) === $this->hash ) {
+		if ( spl_object_id( $query ) === $this->query_id ) {
 			remove_filter( 'found_posts_query', array( $this, 'filter__found_posts_query' ), 1000, 2 );
 			if ( $this->do_found_posts ) {
 				return '';
@@ -229,7 +229,7 @@ class ES_WP_Query_Shoehorn {
 	 * @return int
 	 */
 	public function filter__found_posts( $found_posts, $query ) {
-		if ( spl_object_hash( $query ) === $this->hash ) {
+		if ( spl_object_id( $query ) === $this->query_id ) {
 			remove_filter( 'found_posts', array( $this, 'filter__found_posts' ), 1000, 2 );
 			if ( $this->do_found_posts ) {
 				return $this->found_posts;
@@ -246,7 +246,7 @@ class ES_WP_Query_Shoehorn {
 	 * @return string The SQL query to get posts.
 	 */
 	public function filter__posts_request( $sql, $query ) {
-		if ( spl_object_hash( $query ) === $this->hash ) {
+		if ( spl_object_id( $query ) === $this->query_id ) {
 			remove_filter( 'posts_request', array( $this, 'filter__posts_request' ), 1000, 2 );
 			$this->reboot_query_vars( $query );
 
