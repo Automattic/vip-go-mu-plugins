@@ -398,6 +398,10 @@ class VIP_Filesystem_Local_Stream_Wrapper {
 	public function stream_flush() {
 		$this->debug( sprintf( 'stream_flush =>  %s + %s', $this->path, $this->uri ) );
 
+		if ( $this->handle && static::is_local_file( $this->uri ) ) {
+			return fflush( $this->handle );
+		}
+
 		if ( ! $this->file ) {
 			return false;
 		}
