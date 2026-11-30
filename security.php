@@ -449,14 +449,14 @@ function _vip_is_restricted_account( WP_User $user ) {
 		&& ( 'admin' !== _vip_login_limit_username( $user->user_login ) || 'admin' === strtolower( WPCOM_VIP_MACHINE_USER_LOGIN ) );
 
 	/**
-	 * Filters whether an account is refused logins and login cookies.
+	 * Filters whether an account is refused logins and login cookies, like `authenticate`.
 	 *
 	 * @internal For VIP's own accounts, such as the Jetpack connection owner.
 	 *
-	 * @param bool    $is_restricted Whether the account is refused.
-	 * @param WP_User $user          The account.
+	 * @param WP_User|WP_Error $user     The account, or a WP_Error to refuse it.
+	 * @param string           $username The account's login.
 	 */
-	return (bool) apply_filters( 'vip_is_restricted_account', $is_restricted, $user );
+	return $is_restricted || is_wp_error( apply_filters( 'vip_restrict_account_login', $user, $user->user_login ) );
 }
 
 function wpcom_vip_limit_logins_for_restricted_usernames( $user, $username ) {
