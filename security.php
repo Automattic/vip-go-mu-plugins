@@ -444,9 +444,8 @@ add_action( 'wp_login', 'wpcom_vip_login_limiter_on_success' );
  * @return bool
  */
 function _vip_is_restricted_account( WP_User $user ) {
-	// Accounts named admin can still log in by email, unless admin is the machine account's login.
-	$is_restricted = wpcom_vip_is_restricted_username( $user->user_login )
-		&& ( 'admin' !== _vip_login_limit_username( $user->user_login ) || 'admin' === strtolower( WPCOM_VIP_MACHINE_USER_LOGIN ) );
+	// Accounts named admin can still log in by email.
+	$is_restricted = wpcom_vip_is_restricted_username( $user->user_login ) && 'admin' !== _vip_login_limit_username( $user->user_login );
 
 	/**
 	 * Filters whether an account is refused logins and login cookies, like `authenticate`.
