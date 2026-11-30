@@ -13,8 +13,6 @@ namespace Automattic\VIP\Integrations;
 // phpcs:disable WordPress.PHP.DevelopmentFunctions.error_log_var_export -- writes a PHP fixture
 
 use Automattic\Test\Constant_Mocker;
-use Automattic\VIP\Feature;
-use ReflectionClass;
 use WP_UnitTestCase;
 
 use function Automattic\Test\Utils\get_class_method_as_public;
@@ -22,15 +20,6 @@ use function Automattic\Test\Utils\get_class_method_as_public;
 require_once __DIR__ . '/fake-integration.php';
 
 class Generic_Integrations_Test extends WP_UnitTestCase {
-	private const SITE_ID = 1234;
-
-	private array $original_feature_ids;
-	private array $original_feature_percentages;
-	private array $original_feature_envs;
-
-	/** @var array<string,mixed> Feature's statics as declared in class-feature.php. */
-	private array $declared_feature_defaults;
-
 	/** @var string[] */
 	private array $warnings = [];
 
@@ -39,19 +28,6 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 
 	public function setUp(): void {
 		parent::setUp();
-
-		$this->original_feature_ids         = Feature::$feature_ids;
-		$this->original_feature_percentages = Feature::$feature_percentages;
-		$this->original_feature_envs        = Feature::$feature_envs;
-
-		// Other suites (e.g. test-class-feature.php) overwrite Feature's statics without restoring
-		// them, so start every test from the values declared in class-feature.php.
-		$this->declared_feature_defaults = ( new ReflectionClass( Feature::class ) )->getDefaultProperties();
-		Feature::$feature_ids            = $this->declared_feature_defaults['feature_ids'];
-		Feature::$feature_percentages    = $this->declared_feature_defaults['feature_percentages'];
-		Feature::$feature_envs           = $this->declared_feature_defaults['feature_envs'];
-
-		Constant_Mocker::define( 'FILES_CLIENT_SITE_ID', self::SITE_ID );
 
 		$this->warnings = [];
 		set_error_handler( function ( int $errno, string $errstr ) {
@@ -62,10 +38,6 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 
 	public function tearDown(): void {
 		restore_error_handler();
-
-		Feature::$feature_ids         = $this->original_feature_ids;
-		Feature::$feature_percentages = $this->original_feature_percentages;
-		Feature::$feature_envs        = $this->original_feature_envs;
 
 		Constant_Mocker::clear();
 		remove_all_filters( 'vip_integrations_pre_load_active_integrations' );
@@ -79,10 +51,6 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 		}
 
 		parent::tearDown();
-	}
-
-	private function enable_feature_for_site(): void {
-		Feature::$feature_ids[ GENERIC_INTEGRATIONS_FEATURE ] = [ self::SITE_ID => true ];
 	}
 
 	private function entry( string $folder = 'acme-sync', array $overrides = [] ): array {
@@ -110,23 +78,34 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 		return $dir;
 	}
 
-	public function test__feature_is_off_by_default(): void {
-		// What class-feature.php declares, whatever earlier tests did to the statics.
-		$this->assertArrayHasKey( GENERIC_INTEGRATIONS_FEATURE, $this->declared_feature_defaults['feature_ids'] );
-		$this->assertSame( [], $this->declared_feature_defaults['feature_ids'][ GENERIC_INTEGRATIONS_FEATURE ] );
-		$this->assertArrayNotHasKey( GENERIC_INTEGRATIONS_FEATURE, $this->declared_feature_defaults['feature_percentages'] );
-		$this->assertArrayNotHasKey( GENERIC_INTEGRATIONS_FEATURE, $this->declared_feature_defaults['feature_envs'] );
+	public function test__is_on_by_default(): void {
+		$this->assertTrue( generic_integrations_enabled() );
+	}
+
+	public function test__is_off_when_the_disabled_constant_is_true(): void {
+		Constant_Mocker::define( 'VIP_GENERIC_INTEGRATIONS_DISABLED', true );
 
 		$this->assertFalse( generic_integrations_enabled() );
 	}
 
-	public function test__feature_is_on_for_an_enabled_environment(): void {
-		$this->enable_feature_for_site();
+	public function test__stays_on_when_the_disabled_constant_is_not_true(): void {
+		Constant_Mocker::define( 'VIP_GENERIC_INTEGRATIONS_DISABLED', false );
 
 		$this->assertTrue( generic_integrations_enabled() );
 	}
 
-	public function test__register_reads_nothing_and_registers_nothing_while_off(): void {
+	public function test__register_registers_nothing_without_a_mapping(): void {
+		Constant_Mocker::define( 'WPVIP_INTEGRATIONS_CONFIG_DIR', $this->temp_dir() );
+		$integrations = new Integrations();
+
+		register_generic_integrations( $integrations );
+
+		$this->assertSame( [], $integrations->get_all_integrations() );
+		$this->assertSame( [], $this->warnings );
+	}
+
+	public function test__register_reads_nothing_and_registers_nothing_when_disabled(): void {
+		Constant_Mocker::define( 'VIP_GENERIC_INTEGRATIONS_DISABLED', true );
 		$read = false;
 		add_filter( 'vip_integrations_pre_load_active_integrations', function () use ( &$read ) {
 			$read = true;
@@ -143,8 +122,7 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 		$this->assertSame( [], $integrations->get_all_integrations() );
 	}
 
-	public function test__register_registers_each_entry_while_on(): void {
-		$this->enable_feature_for_site();
+	public function test__register_registers_each_entry(): void {
 		$this->use_mapping( [
 			'format'       => 1,
 			'integrations' => [
@@ -163,7 +141,6 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 	}
 
 	public function test__register_keeps_a_hand_written_integration_with_the_same_slug(): void {
-		$this->enable_feature_for_site();
 		$this->use_mapping( [
 			'format'       => 1,
 			'integrations' => [ 'fake' => $this->entry( 'fake' ) ],
@@ -679,7 +656,6 @@ class Generic_Integrations_Test extends WP_UnitTestCase {
 	}
 
 	public function test__activating_platform_integrations_defines_the_constant(): void {
-		$this->enable_feature_for_site();
 		$this->use_mapping( [ 'integrations' => [ 'acme-sync' => $this->entry( 'acme-sync', [ 'scope' => 'network' ] ) ] ] );
 		add_filter( 'vip_integrations_pre_load_config', fn( $config, $path, $slug ) => 'acme-sync' === $slug ? $this->acme_sync_config() : $config, 10, 3 );
 

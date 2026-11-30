@@ -7,13 +7,6 @@
 
 namespace Automattic\VIP\Integrations;
 
-use Automattic\VIP\Feature;
-
-/**
- * The feature that turns this on for a site. See lib/feature/class-feature.php.
- */
-const GENERIC_INTEGRATIONS_FEATURE = 'vip-generic-integrations';
-
 /**
  * The mapping's file in the integrations config directory.
  */
@@ -38,10 +31,10 @@ const ACTIVE_INTEGRATION_OPTIONAL_KEYS = [
 ];
 
 /**
- * Whether the feature is on for this site.
+ * On unless the site defines `VIP_GENERIC_INTEGRATIONS_DISABLED` as true.
  */
 function generic_integrations_enabled(): bool {
-	return true === Feature::is_enabled( GENERIC_INTEGRATIONS_FEATURE );
+	return ! ( defined( 'VIP_GENERIC_INTEGRATIONS_DISABLED' ) && true === constant( 'VIP_GENERIC_INTEGRATIONS_DISABLED' ) );
 }
 
 /**
