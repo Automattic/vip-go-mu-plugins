@@ -471,33 +471,30 @@ function wpcom_vip_limit_logins_for_restricted_usernames( $user, $username ) {
 add_filter( 'authenticate', 'wpcom_vip_limit_logins_for_restricted_usernames', 30, 2 ); // core authenticates on 20
 
 /**
- * Ends a restricted account's sessions and stops the request.
+ * Refuses a restricted account's login cookie: ends its sessions and stops the request.
  *
  * @internal
  *
- * @param WP_User $user The account.
+ * @param WP_User $user The account whose login cookie is being set or used.
  */
-function _vip_end_restricted_account_sessions( WP_User $user ) {
-	WP_Session_Tokens::get_instance( $user->ID )->destroy_all();
-	wp_die( 'Logins are restricted for that user. Please try a different user account.', '', [ 'response' => 403 ] );
+function _vip_refuse_restricted_account_cookie( WP_User $user ) {
+	if ( _vip_is_restricted_account( $user ) ) {
+		WP_Session_Tokens::get_instance( $user->ID )->destroy_all();
+		wp_die( 'Logins are restricted for that user. Please try a different user account.', '', [ 'response' => 403 ] );
+	}
 }
 
 // Logins that don't go through `authenticate`, such as single sign-on, still set login cookies.
-// The parameters after `$send` are optional because core passes them from WordPress 6.2.
-add_filter( 'send_auth_cookies', function ( $send, $expire = 0, $expiration = 0, $user_id = 0 ) {
-	$user = $send && $user_id ? get_userdata( $user_id ) : false;
-	if ( $user && _vip_is_restricted_account( $user ) ) {
-		_vip_end_restricted_account_sessions( $user );
+add_action( 'set_auth_cookie', function ( $auth_cookie, $expire, $expiration, $user_id ) {
+	$user = get_userdata( $user_id );
+	if ( $user ) {
+		_vip_refuse_restricted_account_cookie( $user );
 	}
-
-	return $send;
-}, PHP_INT_MAX, 4 );
+}, 10, 4 );
 
 // Refuse login cookies that were set some other way, or before the account was restricted, when they're used.
 add_action( 'auth_cookie_valid', function ( $cookie_elements, $user ) {
-	if ( _vip_is_restricted_account( $user ) ) {
-		_vip_end_restricted_account_sessions( $user );
-	}
+	_vip_refuse_restricted_account_cookie( $user );
 }, 10, 2 );
 
 function wpcom_vip_login_limiter_authenticate( $user, $username, $password ) {

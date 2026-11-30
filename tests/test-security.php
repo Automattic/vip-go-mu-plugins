@@ -91,8 +91,6 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$user_id = username_exists( $user_login );
 		$manager = WP_Session_Tokens::get_instance( $user_id );
 		$cookie  = wp_generate_auth_cookie( $user_id, time() + HOUR_IN_SECONDS, 'auth', $manager->create( time() + HOUR_IN_SECONDS ) );
-		// The WP test suite blocks auth cookies for every test.
-		remove_filter( 'send_auth_cookies', '__return_false' );
 
 		try {
 			if ( 'set' === $when ) {
