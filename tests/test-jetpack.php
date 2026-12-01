@@ -2,6 +2,8 @@
 
 // phpcs:disable PEAR.NamingConventions.ValidClassName.Invalid
 
+use function Automattic\Test\Utils\run_php;
+
 class VIP_Go__Core__Default_VIP_Jetpack_Version extends WP_UnitTestCase {
 	public function test__vip_default_jetpack_version() {
 		global $wp_version;
@@ -63,5 +65,14 @@ class VIP_Go__Core__Default_VIP_Jetpack_Version extends WP_UnitTestCase {
 		$this->assertSame( 'requires WordPress 6.9 or newer', $this->compatibility_error( '6.9', '7.4' ), 'WordPress too old' );
 		$this->assertSame( 'requires PHP 99.0 or newer', $this->compatibility_error( '6.8', '99.0' ), 'PHP too old' );
 		$this->assertSame( '', $this->compatibility_error( '6.8', '7.4' ), 'Compatible' );
+	}
+
+	public function test_connection_owner_protections_load_when_jetpack_is_skipped(): void {
+		$result = run_php( [ __DIR__ . '/fixtures/jetpack/skip-load.php' ] );
+
+		$this->assertSame( 0, $result['exit'], $result['stderr'] );
+		$hooks = explode( "\n", trim( $result['stdout'] ) );
+		$this->assertContains( 'authenticate', $hooks );
+		$this->assertContains( 'vip_restrict_account_login', $hooks );
 	}
 }
