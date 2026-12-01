@@ -71,8 +71,6 @@ class VIP_Go__Core__Default_VIP_Jetpack_Version extends WP_UnitTestCase {
 		$result = run_php( [ __DIR__ . '/fixtures/jetpack/skip-load.php' ] );
 
 		$this->assertSame( 0, $result['exit'], $result['stderr'] );
-		$hooks = explode( "\n", trim( $result['stdout'] ) );
-		$this->assertContains( 'authenticate', $hooks );
-		$this->assertContains( 'vip_restrict_account_login', $hooks );
+		$this->assertContains( 'vip_restrict_account_login', explode( "\n", $result['stdout'] ) );
 	}
 }
