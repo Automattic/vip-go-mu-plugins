@@ -70,6 +70,10 @@ if ( file_exists( __DIR__ . '/integrations/shareadraft.php' ) ) {
 	require_once __DIR__ . '/integrations/shareadraft.php';
 }
 
+if ( file_exists( __DIR__ . '/integrations/encypher-provenance.php' ) ) {
+	require_once __DIR__ . '/integrations/encypher-provenance.php';
+}
+
 if ( file_exists( __DIR__ . '/integrations/gist-answers.php' ) ) {
 	require_once __DIR__ . '/integrations/gist-answers.php';
 }
@@ -123,6 +127,10 @@ if ( class_exists( __NAMESPACE__ . '\\ClipisodeIntegration' ) ) {
 
 if ( class_exists( __NAMESPACE__ . '\\ShareadraftIntegration' ) ) {
 	IntegrationsSingleton::instance()->register( new ShareadraftIntegration( 'shareadraft' ) );
+}
+
+if ( class_exists( __NAMESPACE__ . '\\EncypherProvenanceIntegration' ) ) {
+	IntegrationsSingleton::instance()->register( new EncypherProvenanceIntegration( 'encypher-provenance' ) );
 }
 
 if ( class_exists( __NAMESPACE__ . '\\GistAnswersIntegration' ) ) {
