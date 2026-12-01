@@ -2,14 +2,14 @@ import cx from 'classnames';
 import { createPortal, forwardRef } from 'preact/compat';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 
-import { InfoStrip } from './info-strip';
-import { QueryDetail } from './query-detail';
-import { QueryList } from './query-list';
 import { AnnounceContext, SearchContext } from '../context';
 import { deepActiveElement, eventOrigin, shadowContainer } from '../dom';
 // The panel's CSS, as a string for its shadow root.
 import panelStyles from '../style/style.scss?shadow';
 import { describeQuery, formatDuration, isDraftEdited } from '../utils';
+import { InfoStrip } from './info-strip';
+import { QueryDetail } from './query-detail';
+import { QueryList } from './query-list';
 
 const THEME_KEY = 'vip-search-dev-tools-theme';
 
