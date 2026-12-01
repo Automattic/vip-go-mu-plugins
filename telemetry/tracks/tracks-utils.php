@@ -37,7 +37,7 @@ function get_base_properties_of_track_event(): array {
 	// Set VIP organization if it exists.
 	if ( defined( 'VIP_ORG_ID' ) ) {
 		$org_id = constant( 'VIP_ORG_ID' );
-		if ( is_integer( $org_id ) && $org_id > 0 ) {
+		if ( is_int( $org_id ) && $org_id > 0 ) {
 			$props['vip_org'] = $org_id;
 		}
 	}
@@ -107,7 +107,7 @@ function get_base_properties_of_track_user(): array {
 	} elseif ( defined( 'VIP_GO_APP_ID' ) ) {
 		// Users in the VIP environment.
 		$app_id = constant( 'VIP_GO_APP_ID' );
-		if ( is_integer( $app_id ) && $app_id > 0 ) {
+		if ( is_int( $app_id ) && $app_id > 0 ) {
 			$props['_ui'] = sprintf( '%s_%s', $app_id, $wp_user->ID );
 			$props['_ut'] = 'vip_go_app_wp_user';
 		}

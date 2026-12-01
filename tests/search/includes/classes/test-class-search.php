@@ -927,10 +927,10 @@ class Search_Test extends WP_UnitTestCase {
 		// Reset cache key
 		wp_cache_delete( $this->search_instance::QUERY_COUNT_CACHE_KEY, $this->search_instance::SEARCH_CACHE_GROUP );
 
-		$this->assertEquals( 1, $query_count_incr->invokeArgs( $this->search_instance, [] ), 'initial value should be 1' );
+		$this->assertEquals( 1, $query_count_incr->invokeArgs( null, [] ), 'initial value should be 1' );
 
 		for ( $i = 2; $i < 10; $i++ ) {
-			$this->assertEquals( $i, $query_count_incr->invokeArgs( $this->search_instance, [] ), 'value should increment with loop' );
+			$this->assertEquals( $i, $query_count_incr->invokeArgs( null, [] ), 'value should increment with loop' );
 		}
 	}
 
