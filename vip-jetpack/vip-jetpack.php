@@ -319,9 +319,10 @@ add_action( 'admin_menu', 'vip_remove_jetpack_search_menu_page', PHP_INT_MAX );
  * Get where to send a request for the removed jetpack-search page.
  *
  * Since Jetpack 16.3, the Search links in wp-admin (such as "Manage Search settings" under
- * Jetpack > Settings > Performance) point to the page removed above, which ends in
- * "Sorry, you are not allowed to access this page." Send admins to the Search customization
- * page instead, or to Jetpack > Settings when that page is not registered (e.g. Jetpack is not connected).
+ * Jetpack > Settings > Performance) point to the page removed above. On connected sites that ends in
+ * "Sorry, you are not allowed to access this page." On disconnected or offline sites Jetpack registers
+ * the page as a hidden one, which removing the submenu doesn't block. Send admins to the Search
+ * customization page instead, or to Jetpack > Settings when that page is not registered.
  *
  * @param string $page The requested admin page slug.
  * @return string|false The URL to redirect to, or false to leave the request alone.
@@ -341,11 +342,20 @@ function vip_get_removed_jetpack_search_page_redirect_url( $page ) {
 }
 
 /**
- * Redirect requests for the removed jetpack-search page before core shows its access denied error.
+ * Redirect requests for the removed jetpack-search page.
+ *
+ * Runs at the end of admin_menu, after every page is registered and before core checks page access,
+ * so it covers both the removed submenu and the hidden page Jetpack registers when not connected.
  *
  * @return void
  */
 function vip_redirect_removed_jetpack_search_page() {
+	global $pagenow;
+
+	if ( 'admin.php' !== $pagenow ) {
+		return;
+	}
+
 	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only redirect.
 	$page = isset( $_GET['page'] ) ? sanitize_key( wp_unslash( $_GET['page'] ) ) : '';
 	$url  = vip_get_removed_jetpack_search_page_redirect_url( $page );
@@ -355,7 +365,7 @@ function vip_redirect_removed_jetpack_search_page() {
 		exit;
 	}
 }
-add_action( 'admin_page_access_denied', 'vip_redirect_removed_jetpack_search_page' );
+add_action( 'admin_menu', 'vip_redirect_removed_jetpack_search_page', PHP_INT_MAX );
 
 /**
  * Hide the Jetpack Backup dashboard and menu item (added in Jetpack 16.3).
