@@ -30,7 +30,7 @@ class GistAnswersIntegration extends Integration {
 	/**
 	 * The Gist Answers release to load, from vip-integrations/gist-answers-<VERSION>/.
 	 */
-	const VERSION = '1.0.16';
+	const VERSION = '1.0.17';
 
 	public function is_loaded(): bool {
 		// Defined at the top of the plugin's entry file.
