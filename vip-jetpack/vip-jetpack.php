@@ -316,6 +316,48 @@ function vip_remove_jetpack_search_menu_page() {
 add_action( 'admin_menu', 'vip_remove_jetpack_search_menu_page', PHP_INT_MAX );
 
 /**
+ * Get where to send a request for the removed jetpack-search page.
+ *
+ * Since Jetpack 16.3, the Search links in wp-admin (such as "Manage Search settings" under
+ * Jetpack > Settings > Performance) point to the page removed above, which ends in
+ * "Sorry, you are not allowed to access this page." Send admins to the Search customization
+ * page instead, or to Jetpack > Settings when that page is not registered (e.g. Jetpack is not connected).
+ *
+ * @param string $page The requested admin page slug.
+ * @return string|false The URL to redirect to, or false to leave the request alone.
+ */
+function vip_get_removed_jetpack_search_page_redirect_url( $page ) {
+	global $_registered_pages;
+
+	if ( 'jetpack-search' !== $page || ! current_user_can( 'manage_options' ) ) {
+		return false;
+	}
+
+	$target = isset( $_registered_pages[ get_plugin_page_hookname( 'jetpack-search-configure', '' ) ] )
+		? 'jetpack-search-configure'
+		: 'jetpack#/settings';
+
+	return admin_url( 'admin.php?page=' . $target );
+}
+
+/**
+ * Redirect requests for the removed jetpack-search page before core shows its access denied error.
+ *
+ * @return void
+ */
+function vip_redirect_removed_jetpack_search_page() {
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only redirect.
+	$page = isset( $_GET['page'] ) ? sanitize_key( wp_unslash( $_GET['page'] ) ) : '';
+	$url  = vip_get_removed_jetpack_search_page_redirect_url( $page );
+
+	if ( $url ) {
+		wp_safe_redirect( $url );
+		exit;
+	}
+}
+add_action( 'admin_page_access_denied', 'vip_redirect_removed_jetpack_search_page' );
+
+/**
  * Hide the Jetpack Backup dashboard and menu item (added in Jetpack 16.3).
  */
 add_filter( 'jetpack_backup_dashboard_enabled', '__return_false' );

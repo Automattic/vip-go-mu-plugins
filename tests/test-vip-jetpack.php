@@ -160,4 +160,37 @@ class VIP_Go_Jetpack_Test extends WP_UnitTestCase {
 			),
 		);
 	}
+
+	public function test__removed_jetpack_search_page_redirect_url__ignores_other_pages() {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		$this->assertFalse( vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-settings' ) );
+	}
+
+	public function test__removed_jetpack_search_page_redirect_url__ignores_non_admins() {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+
+		$this->assertFalse( vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-search' ) );
+	}
+
+	public function test__removed_jetpack_search_page_redirect_url__uses_configure_page_when_registered() {
+		global $_registered_pages;
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		$hookname                       = get_plugin_page_hookname( 'jetpack-search-configure', '' );
+		$_registered_pages[ $hookname ] = true;
+
+		$actual = vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-search' );
+		unset( $_registered_pages[ $hookname ] );
+
+		$this->assertSame( admin_url( 'admin.php?page=jetpack-search-configure' ), $actual );
+	}
+
+	public function test__removed_jetpack_search_page_redirect_url__falls_back_to_jetpack_settings() {
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		$this->assertSame( admin_url( 'admin.php?page=jetpack#/settings' ), vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-search' ) );
+	}
 }
