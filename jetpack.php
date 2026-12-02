@@ -654,3 +654,7 @@ function vip_jetpack_load() {
 if ( ! defined( 'WP_INSTALLING' ) ) {
 	vip_jetpack_load();
 }
+
+// The Jetpack connection owner's account stays when Jetpack is skipped or can't load, so keep its protections either way.
+require_once __DIR__ . '/vip-jetpack/connection-pilot/class-jetpack-connection-attendant.php';
+Automattic\VIP\Jetpack\Connection_Pilot\Attendant::instance();

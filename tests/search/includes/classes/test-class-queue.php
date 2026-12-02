@@ -1449,13 +1449,13 @@ class Queue_Test extends WP_UnitTestCase {
 		// Reset cache key
 		wp_cache_delete( $this->queue::INDEX_COUNT_CACHE_KEY, $this->queue::INDEX_COUNT_CACHE_GROUP );
 
-		$this->assertEquals( 1, $index_count_incr->invokeArgs( $this->queue, [] ), 'initial value should be 1' );
+		$this->assertEquals( 1, $index_count_incr->invokeArgs( null, [] ), 'initial value should be 1' );
 
 		for ( $i = 2; $i < 10; $i++ ) {
-			$this->assertEquals( $i, $index_count_incr->invokeArgs( $this->queue, [] ), 'value should increment with loop' );
+			$this->assertEquals( $i, $index_count_incr->invokeArgs( null, [] ), 'value should increment with loop' );
 		}
 
-		$this->assertEquals( 14, $index_count_incr->invokeArgs( $this->queue, [ 5 ] ), 'should increment properly without using the default increment of 1' );
+		$this->assertEquals( 14, $index_count_incr->invokeArgs( null, [ 5 ] ), 'should increment properly without using the default increment of 1' );
 	}
 
 	public function test__count_jobs_all_statuses_should_return_proper_count_by_object_type() {

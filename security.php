@@ -121,13 +121,17 @@ add_filter( 'authenticate', '_vip_login_limit_start_attempt', PHP_INT_MIN, 2 );
  * Records the account for the current attempt and refuses it when it's locked, so later callbacks get the error
  * instead of the account. Sites that unhook wpcom_vip_login_limiter_authenticate() keep the limit off here too.
  *
+ * Accounts with a restricted login are skipped: logging in by that login is refused anyway, and counting guesses
+ * of it against the account would lock the account out of logging in by email. Their limits stay with the
+ * username as entered.
+ *
  * @internal
  *
  * @param WP_User|WP_Error $user The account core found for the login attempt.
  * @return WP_User|WP_Error
  */
 function _vip_login_limit_check_user( $user ) {
-	if ( ! $user instanceof WP_User ) {
+	if ( ! $user instanceof WP_User || wpcom_vip_is_restricted_username( $user->user_login ) ) {
 		return $user;
 	}
 
@@ -431,11 +435,33 @@ function wpcom_vip_login_limiter_on_success( $username ) {
 }
 add_action( 'wp_login', 'wpcom_vip_login_limiter_on_success' );
 
+/**
+ * Whether an account is refused logins, whichever username or email it logs in with.
+ *
+ * @internal
+ *
+ * @param WP_User $user The account.
+ * @return bool
+ */
+function _vip_is_restricted_account( WP_User $user ) {
+	// Accounts named admin can still log in by email.
+	$is_restricted = wpcom_vip_is_restricted_username( $user->user_login ) && 'admin' !== _vip_login_limit_username( $user->user_login );
+
+	/**
+	 * Filters whether an account is refused logins and login cookies, like `authenticate`.
+	 *
+	 * @internal For VIP's own accounts, such as the Jetpack connection owner.
+	 *
+	 * @param WP_User|WP_Error $user     The account, or a WP_Error to refuse it.
+	 * @param string           $username The account's login.
+	 */
+	return $is_restricted || is_wp_error( apply_filters( 'vip_restrict_account_login', $user, $user->user_login ) );
+}
+
 function wpcom_vip_limit_logins_for_restricted_usernames( $user, $username ) {
 	// Also check the account that was logged in, which another handler may have found by a different username.
-	$is_restricted_username = wpcom_vip_is_restricted_username( $username )
-		|| ( $user instanceof WP_User && ! empty( $username ) && wpcom_vip_is_restricted_username( $user->user_login ) );
-	if ( $is_restricted_username ) {
+	$is_restricted_account = $user instanceof WP_User && ! empty( $username ) && _vip_is_restricted_account( $user );
+	if ( wpcom_vip_is_restricted_username( $username ) || $is_restricted_account ) {
 		return new WP_Error( 'restricted-login', 'Logins are restricted for that user. Please try a different user account.' );
 	}
 
@@ -443,13 +469,42 @@ function wpcom_vip_limit_logins_for_restricted_usernames( $user, $username ) {
 }
 add_filter( 'authenticate', 'wpcom_vip_limit_logins_for_restricted_usernames', 30, 2 ); // core authenticates on 20
 
+/**
+ * Refuses a restricted account's login cookie: ends its sessions and stops the request.
+ *
+ * @internal
+ *
+ * @param WP_User $user The account whose login cookie is being set or used.
+ */
+function _vip_refuse_restricted_account_cookie( WP_User $user ) {
+	if ( _vip_is_restricted_account( $user ) ) {
+		WP_Session_Tokens::get_instance( $user->ID )->destroy_all();
+		wp_die( 'Logins are restricted for that user. Please try a different user account.', '', [ 'response' => 403 ] );
+	}
+}
+
+// Logins that don't go through `authenticate`, such as single sign-on, still set login cookies.
+add_action( 'set_auth_cookie', function ( $auth_cookie, $expire, $expiration, $user_id ) {
+	$user = get_userdata( $user_id );
+	if ( $user ) {
+		_vip_refuse_restricted_account_cookie( $user );
+	}
+}, 10, 4 );
+
+// Refuse login cookies that were set some other way, or before the account was restricted, when they're used.
+add_action( 'auth_cookie_valid', function ( $cookie_elements, $user ) {
+	_vip_refuse_restricted_account_cookie( $user );
+}, 10, 2 );
+
 function wpcom_vip_login_limiter_authenticate( $user, $username, $password ) {
 	if ( empty( $username ) && empty( $password ) ) {
 		return $user;
 	}
 
 	// Check the username as entered and its accounts: the one logged in, else the ones core found.
-	$accounts = $user instanceof WP_User ? [ $user->user_login ] : _vip_login_limit_attempt_logins( $username );
+	// A restricted account's limits stay with the username as entered, as in _vip_login_limit_check_user().
+	$logged_in = $user instanceof WP_User && ! wpcom_vip_is_restricted_username( $user->user_login );
+	$accounts  = $logged_in ? [ $user->user_login ] : _vip_login_limit_attempt_logins( $username );
 	foreach ( array_unique( array_merge( [ $username ], $accounts ) ) as $account ) {
 		$is_login_limited = wpcom_vip_username_is_limited( $account, CACHE_GROUP_LOGIN_LIMIT );
 		if ( is_wp_error( $is_login_limited ) ) {

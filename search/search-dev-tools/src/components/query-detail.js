@@ -2,12 +2,12 @@ import cx from 'classnames';
 import { memo } from 'preact/compat';
 import { useCallback, useContext, useMemo, useRef, useState } from 'preact/hooks';
 
-import { CodeEditor, EDITOR_HINT } from './code-editor';
-import { JsonTree } from './json-tree';
 import { AnnounceContext } from '../context';
 import { deepActiveElement } from '../dom';
 import { hitIndex } from '../tree-lines';
 import { RUN_SHORTCUT, backtraceFrames, describeJsonSize, displayPath, formatDuration, formatSize, hitsPerIndex, LARGE_JSON_LINES, isDraftEdited, postData, shortIndexName, summarizeResult } from '../utils';
+import { CodeEditor, EDITOR_HINT } from './code-editor';
+import { JsonTree } from './json-tree';
 
 
 /**
