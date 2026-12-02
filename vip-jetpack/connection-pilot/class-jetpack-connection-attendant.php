@@ -21,6 +21,8 @@ class Attendant {
 	private function __construct() {
 		// Security Enhancements
 		add_filter( 'authenticate', [ $this, 'prevent_login' ], 30, 2 );
+		// Also refuse its login cookies, such as from single sign-on, which skips `authenticate`.
+		add_filter( 'vip_restrict_account_login', [ $this, 'prevent_login' ], 10, 2 );
 		add_filter( 'wp_is_application_passwords_available_for_user', [ $this, 'disable_application_passwords' ], 15, 2 );
 		add_filter( 'map_meta_cap', [ $this, 'modify_user_capabilities' ], PHP_INT_MAX, 4 );
 		// using the internal filter for 2FA.
