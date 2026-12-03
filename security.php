@@ -435,13 +435,32 @@ function wpcom_vip_login_limiter_on_success( $username ) {
 }
 add_action( 'wp_login', 'wpcom_vip_login_limiter_on_success' );
 
+/**
+ * Whether an account is refused logins, whichever username or email it logs in with.
+ *
+ * @internal
+ *
+ * @param WP_User $user The account.
+ * @return bool
+ */
+function _vip_is_restricted_account( WP_User $user ) {
+	// Accounts named admin can still log in by email.
+	$is_restricted = wpcom_vip_is_restricted_username( $user->user_login ) && 'admin' !== _vip_login_limit_username( $user->user_login );
+
+	/**
+	 * Filters whether an account is refused logins and login cookies, like `authenticate`.
+	 *
+	 * @internal For VIP's own accounts, such as the Jetpack connection owner.
+	 *
+	 * @param WP_User|WP_Error $user     The account, or a WP_Error to refuse it.
+	 * @param string           $username The account's login.
+	 */
+	return $is_restricted || is_wp_error( apply_filters( 'vip_restrict_account_login', $user, $user->user_login ) );
+}
+
 function wpcom_vip_limit_logins_for_restricted_usernames( $user, $username ) {
 	// Also check the account that was logged in, which another handler may have found by a different username.
-	// Except accounts named admin: that name is restricted because it's guessed, and they can still log in by email.
-	// The machine account stays refused even when its login is configured as admin.
-	$is_restricted_account = $user instanceof WP_User && ! empty( $username )
-		&& wpcom_vip_is_restricted_username( $user->user_login )
-		&& ( 'admin' !== _vip_login_limit_username( $user->user_login ) || 'admin' === strtolower( WPCOM_VIP_MACHINE_USER_LOGIN ) );
+	$is_restricted_account = $user instanceof WP_User && ! empty( $username ) && _vip_is_restricted_account( $user );
 	if ( wpcom_vip_is_restricted_username( $username ) || $is_restricted_account ) {
 		return new WP_Error( 'restricted-login', 'Logins are restricted for that user. Please try a different user account.' );
 	}
@@ -449,6 +468,33 @@ function wpcom_vip_limit_logins_for_restricted_usernames( $user, $username ) {
 	return $user;
 }
 add_filter( 'authenticate', 'wpcom_vip_limit_logins_for_restricted_usernames', 30, 2 ); // core authenticates on 20
+
+/**
+ * Refuses a restricted account's login cookie: ends its sessions and stops the request.
+ *
+ * @internal
+ *
+ * @param WP_User $user The account whose login cookie is being set or used.
+ */
+function _vip_refuse_restricted_account_cookie( WP_User $user ) {
+	if ( _vip_is_restricted_account( $user ) ) {
+		WP_Session_Tokens::get_instance( $user->ID )->destroy_all();
+		wp_die( 'Logins are restricted for that user. Please try a different user account.', '', [ 'response' => 403 ] );
+	}
+}
+
+// Logins that don't go through `authenticate`, such as single sign-on, still set login cookies.
+add_action( 'set_auth_cookie', function ( $auth_cookie, $expire, $expiration, $user_id ) {
+	$user = get_userdata( $user_id );
+	if ( $user ) {
+		_vip_refuse_restricted_account_cookie( $user );
+	}
+}, 10, 4 );
+
+// Refuse login cookies that were set some other way, or before the account was restricted, when they're used.
+add_action( 'auth_cookie_valid', function ( $cookie_elements, $user ) {
+	_vip_refuse_restricted_account_cookie( $user );
+}, 10, 2 );
 
 function wpcom_vip_login_limiter_authenticate( $user, $username, $password ) {
 	if ( empty( $username ) && empty( $password ) ) {
