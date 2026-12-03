@@ -195,15 +195,8 @@ function can_search_index( string $index_name ): bool {
 		return true;
 	}
 
-	// Membership also keeps switch_to_blog() away from sites that don't exist
-	if ( ! $blog_id || ! is_multisite() || ! is_user_member_of_blog( get_current_user_id(), $blog_id ) ) {
-		return false;
-	}
-
-	switch_to_blog( $blog_id );
-	$allowed = current_user_can( get_dev_tools_cap() );
-	restore_current_blog();
-	return $allowed;
+	// Membership also keeps current_user_can_for_site() from switching to sites that don't exist
+	return $blog_id && is_user_member_of_blog( get_current_user_id(), $blog_id ) && current_user_can_for_site( $blog_id, get_dev_tools_cap() );
 }
 
 /**
