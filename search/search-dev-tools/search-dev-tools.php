@@ -108,8 +108,16 @@ function rest_callback( \WP_REST_Request $request ) {
  * @return boolean
  */
 function should_enable_search_dev_tools(): bool {
-	$cap = apply_filters( 'vip_search_dev_tools_cap', 'manage_options' );
-	return ( current_user_can( $cap ) || ( function_exists( 'is_debug_mode_enabled' ) && is_debug_mode_enabled() ) ) && function_exists( 'ep_get_query_log' );
+	return ( current_user_can( get_dev_tools_cap() ) || ( function_exists( 'is_debug_mode_enabled' ) && is_debug_mode_enabled() ) ) && function_exists( 'ep_get_query_log' );
+}
+
+/**
+ * Capability required to use Dev Tools.
+ *
+ * @return string
+ */
+function get_dev_tools_cap() {
+	return apply_filters( 'vip_search_dev_tools_cap', 'manage_options' );
 }
 
 /**
@@ -174,8 +182,8 @@ function get_search_url_indexes( $url ): ?string {
 
 /**
  * Whether the current user may search one of this environment's indexes: any of them as a super admin, otherwise
- * a site's own index (not a global index or network alias) of the current site, or of another site where Dev Tools
- * is enabled for them.
+ * a site's own index (not a global index or network alias) of the current site, or of another site where they have
+ * the Dev Tools capability.
  *
  * @param string $index_name Index name.
  * @return bool
@@ -193,7 +201,7 @@ function can_search_index( string $index_name ): bool {
 	}
 
 	switch_to_blog( $blog_id );
-	$allowed = should_enable_search_dev_tools();
+	$allowed = current_user_can( get_dev_tools_cap() );
 	restore_current_blog();
 	return $allowed;
 }
