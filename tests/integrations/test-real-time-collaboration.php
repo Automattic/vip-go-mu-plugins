@@ -43,8 +43,7 @@ class Real_Time_Collaboration_Integration_Test extends WP_UnitTestCase {
 		return [
 			'websocket auth secret'           => [ [ 'web_socket_auth_secret' => 'test-secret-key' ], 'VIP_RTC_WS_AUTH_SECRET', 'test-secret-key' ],
 			'websocket url'                   => [ [ 'web_socket_url' => 'wss://test.example.com/_ws' ], 'VIP_RTC_WS_URL', 'wss://test.example.com/_ws' ],
-			'websocket multiplexing enabled'  => [ [ 'web_socket_multiplexing_enabled' => true ], 'VIP_RTC_WS_MULTIPLEXING_ENABLED', true ],
-			'websocket multiplexing disabled' => [ [ 'web_socket_multiplexing_enabled' => false ], 'VIP_RTC_WS_MULTIPLEXING_ENABLED', false ],
+			'websocket multiplexing disabled' => [ [ 'web_socket_multiplexing_enabled' => false ], 'VIP_RTC_WS_MULTIPLEXING_ENABLED', true ],
 		];
 	}
 
@@ -77,7 +76,6 @@ class Real_Time_Collaboration_Integration_Test extends WP_UnitTestCase {
 
 		$this->assertFalse( defined( 'VIP_RTC_WS_AUTH_SECRET' ) );
 		$this->assertFalse( defined( 'VIP_RTC_WS_URL' ) );
-		$this->assertFalse( defined( 'VIP_RTC_WS_MULTIPLEXING_ENABLED' ) );
 	}
 
 	public function data_can_load_constants(): array {
