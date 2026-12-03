@@ -76,6 +76,7 @@ class Real_Time_Collaboration_Integration_Test extends WP_UnitTestCase {
 
 		$this->assertFalse( defined( 'VIP_RTC_WS_AUTH_SECRET' ) );
 		$this->assertFalse( defined( 'VIP_RTC_WS_URL' ) );
+		$this->assertTrue( constant( 'VIP_RTC_WS_MULTIPLEXING_ENABLED' ) );
 	}
 
 	public function data_can_load_constants(): array {
