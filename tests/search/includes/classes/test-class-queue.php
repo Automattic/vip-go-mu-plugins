@@ -977,7 +977,7 @@ class Queue_Test extends WP_UnitTestCase {
 	}
 
 	public function test_process_jobs_skips_posts_that_left_the_index() {
-		$jobs = $this->schedule_jobs_for_new_posts( 4 );
+		$jobs = $this->schedule_jobs_for_new_posts( 5 );
 		$ids  = array_map( 'intval', wp_list_pluck( $jobs, 'object_id' ) );
 
 		$indexed = array();
@@ -1001,13 +1001,39 @@ class Queue_Test extends WP_UnitTestCase {
 					'post_status' => 'draft',
 				) );
 				wp_delete_post( $ids[3], true );
+				wp_update_post( array(
+					'ID'            => $ids[4],
+					'post_password' => 'secret',
+				) );
 
 				$this->queue->process_jobs( $jobs );
 			}
 		);
 
-		$this->assertSame( array( $ids[0] ), $indexed, 'only the post that is still published should be indexed' );
+		$this->assertSame( array( $ids[0] ), $indexed, 'only the post that is still published and has no password should be indexed' );
 		$this->assertEquals( 0, $this->queue->count_jobs( 'all' ), 'the skipped posts\' jobs should be deleted too' );
+	}
+
+	public function test_process_jobs_indexes_a_post_with_a_password_that_a_filter_lets_through() {
+		add_filter( 'ep_pre_kill_sync_for_password_protected', '__return_false' );
+		$jobs = $this->schedule_jobs_for_new_posts( 1 );
+		wp_update_post( array(
+			'ID'            => $jobs[0]->object_id,
+			'post_password' => 'secret',
+		) );
+
+		$indexed = array();
+		$this->with_es_http(
+			function ( $args, $url ) use ( &$indexed ) {
+				if ( false !== strpos( $url, '/_bulk' ) && preg_match_all( '/"_id":(\d+)/', $args['body'], $matches ) ) {
+					$indexed = $matches[1];
+				}
+				return self::es_response( '{"errors":false,"items":[]}' );
+			},
+			fn() => $this->queue->process_jobs( $jobs )
+		);
+
+		$this->assertSame( array( $jobs[0]->object_id ), $indexed, 'a post with a password should be indexed when ep_pre_kill_sync_for_password_protected lets it through' );
 	}
 
 	public function test_process_jobs_keeps_a_job_handed_back_to_the_queue() {

@@ -1018,8 +1018,8 @@ class Queue {
 				// If the Indexable (e.g. its feature was turned off) or the index version no longer exists, there's nothing to index into
 				$ids = $indexable && array_key_exists( intval( $index_version ), $versioning->get_versions( $indexable ) ) ? wp_list_pluck( $jobs, 'object_id' ) : [];
 
-				// Posts deleted, trashed or unpublished since they were queued were already removed from the index by
-				// ElasticPress's sync, and indexing them would put them back
+				// Posts deleted, trashed, unpublished or given a password since they were queued were already removed from the
+				// index by ElasticPress's sync, and indexing them would put them back
 				if ( $ids && 'post' === $type ) {
 					$ids = $this->filter_indexable_post_ids( $indexable, $ids );
 				}
@@ -1146,7 +1146,8 @@ class Queue {
 	}
 
 	/**
-	 * Of the given post IDs, return those whose post exists and has a post type and status ElasticPress indexes
+	 * Of the given post IDs, return those whose post exists, has a post type and status ElasticPress indexes, and isn't kept
+	 * out of the index for having a password
 	 *
 	 * @param \ElasticPress\Indexable $indexable The post Indexable
 	 * @param array                   $ids       Post IDs
@@ -1159,10 +1160,12 @@ class Queue {
 
 		$post_types    = $indexable->get_indexable_post_types();
 		$post_statuses = $indexable->get_indexable_post_status();
+		$sync_manager  = $indexable->sync_manager;
 
-		return array_values( array_filter( $ids, function ( $id ) use ( $post_types, $post_statuses ) {
+		return array_values( array_filter( $ids, function ( $id ) use ( $post_types, $post_statuses, $sync_manager ) {
 			$post = get_post( $id );
-			return $post && in_array( $post->post_type, $post_types, true ) && in_array( $post->post_status, $post_statuses, true );
+			return $post && in_array( $post->post_type, $post_types, true ) && in_array( $post->post_status, $post_statuses, true )
+				&& ! $sync_manager->kill_sync_for_password_protected( false, $id );
 		} ) );
 	}
 
