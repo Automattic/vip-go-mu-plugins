@@ -172,9 +172,10 @@ class RealTimeCollaborationIntegration extends Integration {
 			define( 'VIP_RTC_WS_URL', $env_config['web_socket_url'] );
 		}
 
-		// Set up WebSocket multiplexing constant
-		if ( isset( $env_config['web_socket_multiplexing_enabled'] ) && ! defined( 'VIP_RTC_WS_MULTIPLEXING_ENABLED' ) ) {
-			define( 'VIP_RTC_WS_MULTIPLEXING_ENABLED', $env_config['web_socket_multiplexing_enabled'] );
+		// Always enable WebSocket multiplexing. Older RTC plugin versions use it only when this
+		// constant is true, so the environment integration config can no longer turn it off.
+		if ( ! defined( 'VIP_RTC_WS_MULTIPLEXING_ENABLED' ) ) {
+			define( 'VIP_RTC_WS_MULTIPLEXING_ENABLED', true );
 		}
 	}
 }
