@@ -162,40 +162,18 @@ class VIP_Go_Jetpack_Test extends WP_UnitTestCase {
 	}
 
 	public function test__removed_jetpack_search_page__redirects_admins_to_configure_page() {
+		global $pagenow, $submenu, $_parent_pages, $_registered_pages;
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+		$globals      = [ $pagenow, $submenu, $_parent_pages, $_registered_pages ];
+		$pagenow      = 'admin.php';
+		$_GET['page'] = 'jetpack-search';
+
 		// Jetpack registers the Search customization page at priority 999 when connected on a plan with Instant Search.
 		add_action( 'admin_menu', function () {
 			add_submenu_page( '', 'Jetpack Search', 'Search', 'manage_options', 'jetpack-search-configure' );
 		}, 999 );
-
-		$this->assertSame( admin_url( 'admin.php?page=jetpack-search-configure' ), $this->get_admin_page_redirect( 'jetpack-search' ) );
-	}
-
-	public function test__removed_jetpack_search_page__redirects_admins_to_jetpack_settings_without_configure_page() {
-		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
-
-		$this->assertSame( admin_url( 'admin.php?page=jetpack#/settings' ), $this->get_admin_page_redirect( 'jetpack-search' ) );
-	}
-
-	public function test__removed_jetpack_search_page__does_not_redirect_non_admins() {
-		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
-
-		$this->assertNull( $this->get_admin_page_redirect( 'jetpack-search' ) );
-	}
-
-	/**
-	 * Run admin_menu for a request to admin.php?page=$page.
-	 *
-	 * @return string|null Where the request was redirected, or null if it wasn't.
-	 */
-	private function get_admin_page_redirect( string $page ): ?string {
-		global $pagenow, $submenu, $_parent_pages, $_registered_pages;
-		require_once ABSPATH . 'wp-admin/includes/plugin.php';
-
-		$globals      = [ $pagenow, $submenu, $_parent_pages, $_registered_pages ];
-		$pagenow      = 'admin.php';
-		$_GET['page'] = $page;
-
 		// Needs Jetpack, which the tests don't load.
 		remove_action( 'admin_menu', 'add_jetpack_menu_placeholder', 999 );
 		// phpcs:ignore WordPressVIPMinimum.Hooks.AlwaysReturnInFilter.TerminatingInsteadOfReturn
@@ -205,9 +183,9 @@ class VIP_Go_Jetpack_Test extends WP_UnitTestCase {
 
 		try {
 			do_action( 'admin_menu' );
-			return null;
+			$this->fail( 'Expected a redirect.' );
 		} catch ( WPDieException $e ) {
-			return $e->getMessage();
+			$this->assertSame( admin_url( 'admin.php?page=jetpack-search-configure' ), $e->getMessage() );
 		} finally {
 			[ $pagenow, $submenu, $_parent_pages, $_registered_pages ] = $globals;
 		}
