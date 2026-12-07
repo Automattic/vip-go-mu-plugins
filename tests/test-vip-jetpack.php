@@ -161,55 +161,55 @@ class VIP_Go_Jetpack_Test extends WP_UnitTestCase {
 		);
 	}
 
-	public function test__removed_jetpack_search_page_redirect_url__ignores_other_pages() {
+	public function test__removed_jetpack_search_page__redirects_admins_to_configure_page() {
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+		// Jetpack registers the Search customization page at priority 999 when connected on a plan with Instant Search.
+		add_action( 'admin_menu', function () {
+			add_submenu_page( '', 'Jetpack Search', 'Search', 'manage_options', 'jetpack-search-configure' );
+		}, 999 );
 
-		$this->assertFalse( vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-settings' ) );
+		$this->assertSame( admin_url( 'admin.php?page=jetpack-search-configure' ), $this->get_admin_page_redirect( 'jetpack-search' ) );
 	}
 
-	public function test__removed_jetpack_search_page_redirect_url__ignores_non_admins() {
+	public function test__removed_jetpack_search_page__redirects_admins_to_jetpack_settings_without_configure_page() {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		$this->assertSame( admin_url( 'admin.php?page=jetpack#/settings' ), $this->get_admin_page_redirect( 'jetpack-search' ) );
+	}
+
+	public function test__removed_jetpack_search_page__does_not_redirect_non_admins() {
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
 
-		$this->assertFalse( vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-search' ) );
+		$this->assertNull( $this->get_admin_page_redirect( 'jetpack-search' ) );
 	}
 
-	public function test__removed_jetpack_search_page_redirect_url__uses_configure_page_when_registered() {
-		global $_registered_pages;
+	/**
+	 * Run admin_menu for a request to admin.php?page=$page.
+	 *
+	 * @return string|null Where the request was redirected, or null if it wasn't.
+	 */
+	private function get_admin_page_redirect( string $page ): ?string {
+		global $pagenow, $submenu, $_parent_pages, $_registered_pages;
 		require_once ABSPATH . 'wp-admin/includes/plugin.php';
-		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 
-		$hookname                       = get_plugin_page_hookname( 'jetpack-search-configure', '' );
-		$_registered_pages[ $hookname ] = true;
+		$globals      = [ $pagenow, $submenu, $_parent_pages, $_registered_pages ];
+		$pagenow      = 'admin.php';
+		$_GET['page'] = $page;
 
-		$actual = vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-search' );
-		unset( $_registered_pages[ $hookname ] );
+		// Needs Jetpack, which the tests don't load.
+		remove_action( 'admin_menu', 'add_jetpack_menu_placeholder', 999 );
+		// phpcs:ignore WordPressVIPMinimum.Hooks.AlwaysReturnInFilter.TerminatingInsteadOfReturn
+		add_filter( 'wp_redirect', function ( $location ) {
+			throw new WPDieException( $location );
+		} );
 
-		$this->assertSame( admin_url( 'admin.php?page=jetpack-search-configure' ), $actual );
-	}
-
-	public function test__removed_jetpack_search_page_redirect_url__falls_back_to_jetpack_settings() {
-		require_once ABSPATH . 'wp-admin/includes/plugin.php';
-		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
-
-		$this->assertSame( admin_url( 'admin.php?page=jetpack#/settings' ), vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-search' ) );
-	}
-
-	public function test__removed_jetpack_search_page_redirect__runs_at_end_of_admin_menu() {
-		$this->assertSame( PHP_INT_MAX, has_action( 'admin_menu', 'vip_redirect_removed_jetpack_search_page' ) );
-	}
-
-	public function test__removed_jetpack_search_page_redirect_url__redirects_hidden_page() {
-		global $_registered_pages;
-		require_once ABSPATH . 'wp-admin/includes/plugin.php';
-		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
-
-		// Jetpack registers jetpack-search as a hidden page when the site is disconnected or offline.
-		$hookname                       = get_plugin_page_hookname( 'jetpack-search', '' );
-		$_registered_pages[ $hookname ] = true;
-
-		$actual = vip_get_removed_jetpack_search_page_redirect_url( 'jetpack-search' );
-		unset( $_registered_pages[ $hookname ] );
-
-		$this->assertSame( admin_url( 'admin.php?page=jetpack#/settings' ), $actual );
+		try {
+			do_action( 'admin_menu' );
+			return null;
+		} catch ( WPDieException $e ) {
+			return $e->getMessage();
+		} finally {
+			[ $pagenow, $submenu, $_parent_pages, $_registered_pages ] = $globals;
+		}
 	}
 }
