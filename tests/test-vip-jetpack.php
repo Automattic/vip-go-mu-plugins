@@ -176,10 +176,11 @@ class VIP_Go_Jetpack_Test extends WP_UnitTestCase {
 		}, 999 );
 		// Needs Jetpack, which the tests don't load.
 		remove_action( 'admin_menu', 'add_jetpack_menu_placeholder', 999 );
+		// Capture the redirect before other wp_redirect filters (such as VIP Support's) change it.
 		// phpcs:ignore WordPressVIPMinimum.Hooks.AlwaysReturnInFilter.TerminatingInsteadOfReturn
 		add_filter( 'wp_redirect', function ( $location ) {
 			throw new WPDieException( $location );
-		} );
+		}, PHP_INT_MIN );
 
 		try {
 			do_action( 'admin_menu' );
