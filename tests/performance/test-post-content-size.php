@@ -30,6 +30,17 @@ class Test_VIP_Post_Content_Size extends WP_UnitTestCase {
 		] );
 	}
 
+	public function test_allows_customizer_changeset_with_embedded_fonts(): void {
+		// The Customizer saves every change as a new changeset, so it has no stored post to compare with.
+		$css     = '@font-face { src: url(data:font/woff2;base64,' . str_repeat( 'A', 1200 * KB_IN_BYTES ) . '); }';
+		$post_id = wp_insert_post( [
+			'post_type'    => 'customize_changeset',
+			'post_content' => wp_json_encode( [ 'custom_css' => [ 'value' => $css ] ] ),
+		] );
+
+		$this->assertGreaterThan( 0, $post_id );
+	}
+
 	public function test_allows_trashing_post_with_stored_embedded_images(): void {
 		global $wpdb;
 

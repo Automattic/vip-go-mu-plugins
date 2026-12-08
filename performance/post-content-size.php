@@ -21,8 +21,9 @@ add_filter( 'wp_insert_attachment_data', __NAMESPACE__ . '\check_post_content_si
  */
 function check_post_content_size( $data, $postarr ) {
 	// Skip saves an earlier filter cancelled by emptying $data.
-	// Skip revisions: wp_save_post_revision() inserts them after the post itself is saved, and front-end reads don't load them.
-	if ( ! isset( $data['post_content'] ) || 'revision' === $data['post_type'] ) {
+	// Skip revisions and Customizer changesets: front-end reads don't load them, and what they hold is checked when it's
+	// saved to its own post, which can be compared with what's stored there.
+	if ( ! isset( $data['post_content'] ) || in_array( $data['post_type'], [ 'revision', 'customize_changeset' ], true ) ) {
 		return $data;
 	}
 
