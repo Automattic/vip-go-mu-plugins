@@ -79,7 +79,8 @@ function embedded_image_bytes( string $content ): int {
 
 	while ( $processor->next_tag( 'IMG' ) ) {
 		$src = $processor->get_attribute( 'src' );
-		if ( is_string( $src ) && str_starts_with( $src, 'data:' ) ) {
+		// URL schemes are case-insensitive, and browsers trim whitespace around image sources.
+		if ( is_string( $src ) && 0 === stripos( ltrim( $src ), 'data:' ) ) {
 			$bytes += strlen( $src );
 		}
 	}
