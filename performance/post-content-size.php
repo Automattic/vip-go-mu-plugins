@@ -80,19 +80,25 @@ function check_post_content_size( $data, $postarr ) {
  * Counts the bytes of base64 data: URL payloads anywhere in the content: image sources, srcset, CSS, block attributes.
  *
  * Matches the ";base64," marker rather than the data: scheme, because kses strips only the scheme for users without
- * unfiltered_html and leaves the payload in place.
+ * unfiltered_html and leaves the payload in place. Like data: URL decoders, matches the marker in any case and reads
+ * the payload across whitespace, such as line-wrapped base64; the whitespace itself isn't counted.
  */
 function embedded_base64_bytes( string $content ): int {
-	$marker   = ';base64,';
-	$alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
-	$bytes    = 0;
-	$offset   = strpos( $content, $marker );
+	$marker     = ';base64,';
+	$alphabet   = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+	$whitespace = " \t\n\r\f";
+	$bytes      = 0;
+	$offset     = stripos( $content, $marker );
 
 	while ( false !== $offset ) {
 		$offset += strlen( $marker );
-		$length  = strspn( $content, $alphabet, $offset );
-		$bytes  += $length;
-		$offset  = strpos( $content, $marker, $offset + $length );
+		do {
+			$offset += strspn( $content, $whitespace, $offset );
+			$length  = strspn( $content, $alphabet, $offset );
+			$bytes  += $length;
+			$offset += $length;
+		} while ( $length > 0 );
+		$offset = stripos( $content, $marker, $offset );
 	}
 
 	return $bytes;
