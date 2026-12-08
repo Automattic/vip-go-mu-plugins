@@ -1,6 +1,6 @@
 <?php
 
-namespace Automattic\VIP\Tests;
+namespace Automattic\VIP\Performance;
 
 use WP_UnitTestCase;
 use WPDieException;

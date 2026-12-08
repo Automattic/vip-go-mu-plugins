@@ -6,7 +6,7 @@
  * post past the object cache's 1 MB item limit, so every read of the post goes to the database.
  */
 
-namespace Automattic\VIP\Post_Content_Size;
+namespace Automattic\VIP\Performance;
 
 use function Automattic\VIP\Logstash\log2logstash;
 
