@@ -84,22 +84,7 @@ function check_post_content_size( $data, $postarr ) {
  * the payload across whitespace, such as line-wrapped base64; the whitespace itself isn't counted.
  */
 function embedded_base64_bytes( string $content ): int {
-	$marker     = ';base64,';
-	$alphabet   = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
-	$whitespace = " \t\n\r\f";
-	$bytes      = 0;
-	$offset     = stripos( $content, $marker );
+	preg_match_all( '/;base64,([\sa-z0-9+\/=]+)/i', $content, $payloads );
 
-	while ( false !== $offset ) {
-		$offset += strlen( $marker );
-		do {
-			$offset += strspn( $content, $whitespace, $offset );
-			$length  = strspn( $content, $alphabet, $offset );
-			$bytes  += $length;
-			$offset += $length;
-		} while ( $length > 0 );
-		$offset = stripos( $content, $marker, $offset );
-	}
-
-	return $bytes;
+	return strlen( preg_replace( '/\s+/', '', implode( '', $payloads[1] ) ) );
 }
