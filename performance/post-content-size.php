@@ -8,6 +8,8 @@
 
 namespace Automattic\VIP\Performance;
 
+use Automattic\VIP\Utils\Context;
+
 use function Automattic\VIP\Logstash\log2logstash;
 
 add_filter( 'wp_insert_post_data', __NAMESPACE__ . '\check_post_content_size', PHP_INT_MAX, 2 );
@@ -26,7 +28,7 @@ function check_post_content_size( $data, $postarr ) {
 
 	// Leave WP-CLI and the wp-admin importers alone: dying mid-import leaves the import half done, and a log entry per
 	// imported post would use up the log quota that other features share.
-	if ( ( defined( 'WP_CLI' ) && WP_CLI ) || defined( 'WP_LOAD_IMPORTERS' ) ) {
+	if ( Context::is_wp_cli() || defined( 'WP_LOAD_IMPORTERS' ) ) {
 		return $data;
 	}
 
