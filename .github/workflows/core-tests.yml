@@ -69,10 +69,16 @@ jobs:
           - { suite: main, shard: 3 }
           - { suite: groups }
     steps:
+      # The API names a major release x.y, but wordpress-develop tags it x.y.0: x.y is its branch, which moves on
+      # after the release, and checkout prefers a branch to a tag. So add the .0 and check out the tag.
       - name: Get the latest WP version
         id: version
         run: |
-          echo "latest=$(curl -s https://api.wordpress.org/core/version-check/1.7/ | jq -r '.offers | map(select( .response == "upgrade")) | .[0].version')" >> $GITHUB_OUTPUT
+          latest=$(curl -s https://api.wordpress.org/core/version-check/1.7/ | jq -r '.offers | map(select( .response == "upgrade")) | .[0].version')
+          if [[ "${latest}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            latest+='.0'
+          fi
+          echo "latest=${latest}" >> "${GITHUB_OUTPUT}"
 
       - name: Configure environment variables
         run: |
@@ -84,7 +90,7 @@ jobs:
         with:
           repository: wordpress/wordpress-develop
           path: wordpress
-          ref: ${{ steps.version.outputs.latest }}
+          ref: refs/tags/${{ steps.version.outputs.latest }}
 
       - name: Fix WPCS version
         run: |
@@ -194,9 +200,20 @@ jobs:
           # - a8c-files.php disables big image scaling, so PNGs are never scaled down.
           # - The bundled Akismet adds `wordpress_api_key` to the REST settings.
           # - Script module files come from the Gutenberg build, which this job doesn't download.
+          # - 001-core.php turns off random content redirects, which these classes test.
+          # - files/init-filesystem.php always supplies filesystem credentials, overriding the tests' filter.
+          # - vip-plugins.php sorts `active_plugins`, so they no longer load in the order they were saved.
+          # - Core's test fires `auth_cookie_valid` without its documented arguments, which security.php's callback takes.
+          # - 001-core.php drops the http:// origins, so the allowed origins have no key 0, which these tests read.
           excluded='test_wp_generate_attachment_metadata_png_thumbnail_smaller_than_original'
-          excluded+='|WP_Test_REST_Settings_Controller::test_get_items$'
+          excluded+='|WP_Test_REST_Settings_Controller::test_get_item(s|_schema)$'
           excluded+='|test_default_script_module_files_exist'
+          excluded+='|Tests_WP_HandleRandom::|Tests_Query_RandomContentRedirect::|Tests_Rewrite_RandomRewriteRules::'
+          excluded+='|test_should_return_credentials_message_|test_returns_false_without_filesystem_credentials$'
+          excluded+='|test_sends_core_notification_when_core_cannot_be_updated with data set "no filesystem credentials"'
+          excluded+='|Tests_Load_WpGetActiveAndValidPlugins::test_returns_absolute_paths_for_valid_active_plugins$'
+          excluded+='|Tests_REST_API_RestCookieCollectStatus::test_sets_true_when_auth_cookie_valid$'
+          excluded+='|Tests_HTTP_IsAllowedHttpOrigin::test_(returns_origin_when_allowed|returns_empty_string_for_empty_origin|uses_get_http_origin_when_origin_not_provided)$'
 
           # Shards split the test classes by name, balanced on measured run time. Shard 3 takes every class
           # the first two don't match, so a new or renamed class always runs. PHPUnit matches case-insensitively.
