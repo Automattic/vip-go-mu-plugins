@@ -18,8 +18,9 @@ add_filter( 'wp_insert_attachment_data', __NAMESPACE__ . '\check_post_content_si
  * @param array $postarr Sanitized post data; its ID is set when an existing post is updated.
  */
 function check_post_content_size( $data, $postarr ) {
+	// Skip saves an earlier filter cancelled by emptying $data.
 	// Skip revisions: wp_save_post_revision() inserts them after the post itself is saved, and front-end reads don't load them.
-	if ( 'revision' === $data['post_type'] ) {
+	if ( ! isset( $data['post_content'] ) || 'revision' === $data['post_type'] ) {
 		return $data;
 	}
 
