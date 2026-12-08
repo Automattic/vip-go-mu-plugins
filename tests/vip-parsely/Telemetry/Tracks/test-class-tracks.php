@@ -17,8 +17,7 @@ class Tracks_Test extends WP_UnitTestCase {
 	 */
 	public function test_normalize_event_name( string $input, string $expected ) {
 		$normalize_event_name = get_class_method_as_public( Tracks::class, 'normalize_event_name' );
-		$tracks               = new Tracks();
-		$actual               = $normalize_event_name->invokeArgs( $tracks, array( $input ) );
+		$actual               = $normalize_event_name->invokeArgs( null, array( $input ) );
 		self::assertEquals( $expected, $actual );
 	}
 
