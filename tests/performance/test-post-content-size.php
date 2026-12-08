@@ -9,14 +9,13 @@ class Test_VIP_Post_Content_Size extends WP_UnitTestCase {
 	public function setUp(): void {
 		parent::setUp();
 
-		// Users without unfiltered_html get data: URLs stripped by kses; on multisite only super admins have it.
-		$user_id = self::factory()->user->create( [ 'role' => 'administrator' ] );
-		grant_super_admin( $user_id );
-		wp_set_current_user( $user_id );
+		// Without unfiltered_html, kses strips only the data: scheme and keeps the base64 payload.
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'author' ] ) );
 	}
 
 	private function embedded_image_content(): string {
-		return '<img src="data:image/png;base64,' . str_repeat( 'A', MB_IN_BYTES ) . '">';
+		// Several images: core kses fails on a single tag near 1 MB and saves empty content.
+		return str_repeat( '<p><img src="data:image/png;base64,' . str_repeat( 'A', 300 * KB_IN_BYTES ) . '"></p>', 4 );
 	}
 
 	public function test_rejects_save_that_embeds_images_over_limit(): void {

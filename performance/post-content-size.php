@@ -1,6 +1,6 @@
 <?php
 /**
- * Rejects post saves that add over 1 MB of embedded images, and logs any save over 1 MB.
+ * Rejects post saves that add over 1 MB of base64 data, and logs saves over 1 MB outside WP-CLI and imports.
  *
  * Images pasted into the editor can be saved as base64 data: URLs, which barely compress. A few of them push a
  * post past the object cache's 1 MB item limit, so every read of the post goes to the database.
@@ -24,20 +24,23 @@ function check_post_content_size( $data, $postarr ) {
 		return $data;
 	}
 
+	// Leave WP-CLI and the wp-admin importers alone: dying mid-import leaves the import half done, and a log entry per
+	// imported post would use up the log quota that other features share.
+	if ( ( defined( 'WP_CLI' ) && WP_CLI ) || defined( 'WP_LOAD_IMPORTERS' ) ) {
+		return $data;
+	}
+
 	$content = wp_unslash( $data['post_content'] );
 	$bytes   = strlen( $content );
 	if ( $bytes <= MB_IN_BYTES ) {
 		return $data;
 	}
 
-	$image_bytes = embedded_image_bytes( $content );
-
-	// Leave WP-CLI and the wp-admin importers alone: dying mid-import leaves the import half done.
-	$importing = ( defined( 'WP_CLI' ) && WP_CLI ) || defined( 'WP_LOAD_IMPORTERS' );
-	$blocked   = $image_bytes > MB_IN_BYTES && ! $importing;
+	$base64_bytes = embedded_base64_bytes( $content );
+	$blocked      = $base64_bytes > MB_IN_BYTES;
 	if ( $blocked && ! empty( $postarr['ID'] ) ) {
-		// Saves that keep or shrink the stored embedded images pass, so editors can still edit, fix or trash the post.
-		$blocked = $image_bytes > embedded_image_bytes( get_post_field( 'post_content', $postarr['ID'], 'raw' ) );
+		// Saves that keep or shrink the stored base64 data pass, so editors can still edit, fix or trash the post.
+		$blocked = $base64_bytes > embedded_base64_bytes( get_post_field( 'post_content', $postarr['ID'], 'raw' ) );
 	}
 
 	log2logstash( [
@@ -45,19 +48,19 @@ function check_post_content_size( $data, $postarr ) {
 		'feature'  => 'post_content_size',
 		'message'  => 'Post content over 1 MB',
 		'extra'    => [
-			'post_id'     => $postarr['ID'] ?? 0,
-			'post_type'   => $data['post_type'],
-			'bytes'       => $bytes,
-			'image_bytes' => $image_bytes,
-			'blocked'     => $blocked,
+			'post_id'      => $postarr['ID'] ?? 0,
+			'post_type'    => $data['post_type'],
+			'bytes'        => $bytes,
+			'base64_bytes' => $base64_bytes,
+			'blocked'      => $blocked,
 		],
 	] );
 
 	if ( $blocked ) {
 		wp_die(
 			esc_html( sprintf(
-				'This content embeds %s of images as data: URLs, over the 1 MB limit. Upload the images to the Media Library and insert them from there.',
-				size_format( $image_bytes )
+				'This content embeds %s of base64 data, such as pasted images, over the 1 MB limit. Upload the images to the Media Library and insert them from there.',
+				size_format( $base64_bytes, 1 )
 			) ),
 			'Content too large',
 			[
@@ -71,18 +74,22 @@ function check_post_content_size( $data, $postarr ) {
 }
 
 /**
- * Counts the bytes of data: URLs in image sources, where pasted images end up.
+ * Counts the bytes of base64 data: URL payloads anywhere in the content: image sources, srcset, CSS, block attributes.
+ *
+ * Matches the ";base64," marker rather than the data: scheme, because kses strips only the scheme for users without
+ * unfiltered_html and leaves the payload in place.
  */
-function embedded_image_bytes( string $content ): int {
-	$bytes     = 0;
-	$processor = new \WP_HTML_Tag_Processor( $content );
+function embedded_base64_bytes( string $content ): int {
+	$marker   = ';base64,';
+	$alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+	$bytes    = 0;
+	$offset   = strpos( $content, $marker );
 
-	while ( $processor->next_tag( 'IMG' ) ) {
-		$src = $processor->get_attribute( 'src' );
-		// URL schemes are case-insensitive, and browsers trim whitespace around image sources.
-		if ( is_string( $src ) && 0 === stripos( ltrim( $src ), 'data:' ) ) {
-			$bytes += strlen( $src );
-		}
+	while ( false !== $offset ) {
+		$offset += strlen( $marker );
+		$length  = strspn( $content, $alphabet, $offset );
+		$bytes  += $length;
+		$offset  = strpos( $content, $marker, $offset + $length );
 	}
 
 	return $bytes;
