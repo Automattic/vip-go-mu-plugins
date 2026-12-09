@@ -167,16 +167,15 @@ class Cron {
 	 */
 	public function process_jobs( $options ) {
 		if ( isset( $options['job_ids'] ) ) {
-			if ( empty( $options['claim'] ) || ! is_string( $options['claim'] )
-				|| ! is_string( $options['job_ids'] ) || ! preg_match( '/^[0-9]+(?:,[0-9]+)*$/D', $options['job_ids'] ) ) {
-				return;
+			if ( ! empty( $options['claim'] ) && is_string( $options['claim'] )
+				&& is_string( $options['job_ids'] ) && preg_match( '/^\d+(?:,\d+)*$/D', $options['job_ids'] ) ) {
+				$this->queue->process_claimed_jobs( explode( ',', $options['job_ids'] ), $options['claim'] );
 			}
-
-			$this->queue->process_claimed_jobs( explode( ',', $options['job_ids'] ), $options['claim'] );
 			return;
 		}
 
 		// Events scheduled before the rollout may still reference a non-autoloaded option or an ID range.
+		$jobs = [];
 		if ( ! empty( $options['option'] ) ) {
 			$job_ids = get_option( $options['option'] );
 			delete_option( $options['option'] );
@@ -189,15 +188,11 @@ class Cron {
 			$jobs = $this->queue->get_jobs_by_ids( $job_ids );
 		} elseif ( isset( $options['min_id'], $options['max_id'] ) ) {
 			$jobs = $this->queue->get_jobs_by_range( $options['min_id'], $options['max_id'] );
-		} else {
-			return;
 		}
 
-		if ( empty( $jobs ) ) {
-			return;
+		if ( $jobs ) {
+			$this->queue->process_jobs( $jobs );
 		}
-
-		$this->queue->process_jobs( $jobs );
 	}
 
 	/**
@@ -356,30 +351,6 @@ class Cron {
 		}
 
 		return $scheduled;
-	}
-
-	/**
-	 * Keep the first jobs in priority order. Reserve space for the argument names and checkout marker
-	 * within Cron Control's ~1,797 compressed bytes per event. Leave the rest available for the next checkout.
-	 */
-	public static function limit_batch_size( array $jobs ): array {
-		$count = count( $jobs );
-		while ( $count > 1 ) {
-			$ids = implode( ',', wp_list_pluck( $jobs, 'job_id' ) );
-			if ( strlen( $ids ) <= 1600 ) {
-				break;
-			}
-
-			$compressed = gzdeflate( $ids );
-			if ( false !== $compressed && strlen( $compressed ) <= 1600 ) {
-				break;
-			}
-
-			$count = intdiv( $count, 2 );
-			$jobs  = array_slice( $jobs, 0, $count );
-		}
-
-		return $jobs;
 	}
 
 	public function schedule_queue_posts_for_term_taxonomy_id( $term_taxonomy_id ) {

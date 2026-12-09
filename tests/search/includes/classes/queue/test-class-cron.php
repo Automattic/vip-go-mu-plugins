@@ -174,6 +174,43 @@ class Cron_Test extends WP_UnitTestCase {
 		$this->assertSame( [], $this->queue->get_jobs_by_ids( $ids ) );
 	}
 
+	public function test_invalid_direct_batch_leaves_job_scheduled(): void {
+		$this->queue->queue_object( 987654 );
+		$job = $this->queue->checkout_jobs()[0];
+		$this->cron->process_jobs( [
+			'job_ids' => $job->job_id . ',',
+			'claim'   => $job->start_time,
+		] );
+		$this->assertSame( 'scheduled', $this->queue->get_jobs_by_ids( [ $job->job_id ] )[0]->status );
+	}
+
+	public function test_missing_legacy_batch_option_logs_warning(): void {
+		$this->queue->logger = $this->createMock( \Automattic\VIP\Logstash\Logger::class );
+		$this->queue->logger->expects( $this->once() )->method( 'log' )->with(
+			'warning', 'search_queue', 'Missing or invalid legacy search batch option', [ 'homeurl' => home_url() ]
+		);
+		$this->cron->process_jobs( [ 'option' => 'vip:esqp_missing' ] );
+	}
+
+	public function test_schedule_batch_job_reports_scheduling_error(): void {
+		$this->queue->queue_object( 987654 );
+		$this->queue->logger = $this->createMock( \Automattic\VIP\Logstash\Logger::class );
+		$this->queue->logger->expects( $this->once() )->method( 'log' )->with(
+			'warning', 'search_queue', 'Failed to schedule search batch', [
+				'code'  => 'test_schedule_failure',
+				'count' => 1,
+			]
+		);
+		$error = new \WP_Error( 'test_schedule_failure' );
+		$fail  = static fn() => $error;
+		add_filter( 'pre_schedule_event', $fail, 1 );
+		try {
+			$this->assertSame( $error, $this->cron->schedule_batch_job() );
+		} finally {
+			remove_filter( 'pre_schedule_event', $fail, 1 );
+		}
+	}
+
 	public function test_direct_batch_skips_reclaimed_and_running_jobs(): void {
 		$this->queue->queue_objects( [ 987651, 987652, 987653 ] );
 		$jobs = $this->queue->checkout_jobs();
@@ -235,26 +272,33 @@ class Cron_Test extends WP_UnitTestCase {
 		$this->assertSame( [ 'running' ], wp_list_pluck( $this->queue->get_jobs_by_ids( [ $job->job_id ] ), 'status' ) );
 	}
 
-	public function test_direct_batch_limits_sparse_ids_before_checkout(): void {
-		$dense  = [];
-		$sparse = [];
-		for ( $i = 1; $i <= 500; ++$i ) {
-			$dense[]  = (object) [ 'job_id' => (string) ( 1000000 + $i ) ];
-			$sparse[] = (object) [ 'job_id' => (string) hexdec( substr( md5( (string) $i ), 0, 15 ) ) ];
-		}
+	public function test_direct_batch_schedules_full_batch_of_sparse_ids(): void {
+		global $wpdb;
 
-		$this->assertSame( $dense, Cron::limit_batch_size( $dense ) );
-		$batch = Cron::limit_batch_size( $sparse );
-		$this->assertNotEmpty( $batch );
-		$this->assertLessThan( 500, count( $batch ) );
-		$this->assertSame( array_slice( $sparse, 0, count( $batch ) ), $batch );
-		$args = [
-			[
-				'job_ids' => implode( ',', wp_list_pluck( $batch, 'job_id' ) ),
-				'claim'   => '2000-01-01 00:00:00',
-			],
+		// Make the list large even after compression, with one extra job beyond the normal checkout limit.
+		$limit = Cron::PROCESSOR_MAX_OBJECTS_PER_CRON_EVENT;
+		$ids   = [];
+		$rows  = [];
+		for ( $i = 0; $i <= $limit; ++$i ) {
+			$id     = crc32( (string) $i );
+			$ids[]  = $id;
+			$rows[] = $wpdb->prepare( "(%d, %d, 'post', 'queued')", $id, $i + 1 );
+		}
+		$table  = $this->queue->schema->get_table_name();
+		$values = implode( ',', $rows );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Prepared fixture rows.
+		$this->assertSame( $limit + 1, $wpdb->query( "INSERT INTO {$table} (job_id, object_id, object_type, status) VALUES {$values}" ) );
+		sort( $ids, SORT_NUMERIC );
+		$last = array_pop( $ids );
+
+		$this->assertTrue( $this->cron->schedule_batch_job() );
+		$claim = $this->queue->get_jobs_by_ids( [ $ids[0] ] )[0]->start_time;
+		$batch = [
+			'job_ids' => implode( ',', $ids ),
+			'claim'   => $claim,
 		];
-		$this->assertLessThan( 1797, strlen( gzdeflate( maybe_serialize( $args ) ) ) );
+		$this->assertNotFalse( wp_get_scheduled_event( Cron::PROCESSOR_CRON_EVENT_NAME, [ $batch ] ) );
+		$this->assertSame( 'queued', $this->queue->get_jobs_by_ids( [ $last ] )[0]->status );
 	}
 
 	public function schedule_batch_job__scheduling_limits_data() {

@@ -789,8 +789,6 @@ class Queue {
 		$jobs     = array_filter( $jobs, fn( $job ) => self::get_failed_attempts( $job ) === $attempts );
 		$jobs     = array_slice( $jobs, 0, max( 1, intdiv( $count, 10 ** min( $attempts, self::MAX_RETRIES ) ) ) );
 
-		$jobs = Queue\Cron::limit_batch_size( $jobs );
-
 		// Set them as scheduled
 		$job_ids = wp_list_pluck( $jobs, 'job_id' );
 
@@ -1018,12 +1016,11 @@ class Queue {
 			$worker,
 			$claim
 		) );
-		if ( false === $updated ) {
-			$this->logger->log( 'warning', 'search_queue', 'Failed to mark search jobs as running', [ 'count' => count( $job_ids ) ] );
-			return;
-		}
 		if ( ! $updated ) {
-			// Already processed, or since checked out by another batch.
+			// Zero rows is expected for events that already ran or lost their claim.
+			if ( false === $updated ) {
+				$this->logger->log( 'warning', 'search_queue', 'Failed to mark search jobs as running', [ 'count' => count( $job_ids ) ] );
+			}
 			return;
 		}
 
