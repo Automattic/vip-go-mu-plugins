@@ -161,7 +161,7 @@ class Cron_Test extends WP_UnitTestCase {
 		$this->queue->queue_object( 1 );
 		$job_id = $this->queue->get_next_job_for_object( 1, 'post' )->job_id;
 
-		// Schedules the event but reports an error, as WP Activity Log does under Cron Control
+		// Schedules the event but reports an error, as a callback returning null after Cron Control's does
 		$report_error = function ( $pre, $event ) use ( &$report_error, &$event_args ) {
 			remove_filter( 'pre_schedule_event', $report_error );
 			wp_schedule_single_event( $event->timestamp, $event->hook, $event->args );
