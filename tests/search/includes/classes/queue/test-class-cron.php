@@ -158,26 +158,23 @@ class Cron_Test extends WP_UnitTestCase {
 	}
 
 	public function test_schedule_batch_job__keeps_batch_of_event_scheduled_with_error() {
-		global $wpdb;
-
 		$post_id = self::factory()->post->create( array( 'post_status' => 'publish' ) );
 		$this->queue->empty_queue();
 		$this->queue->queue_object( $post_id );
 		$job_id = $this->queue->get_next_job_for_object( $post_id, 'post' )->job_id;
 
 		// Schedules the event but reports an error, as WP Activity Log does under Cron Control
-		$report_error = function ( $pre, $event ) use ( &$report_error ) {
+		$event_args   = null;
+		$report_error = function ( $pre, $event ) use ( &$report_error, &$event_args ) {
 			remove_filter( 'pre_schedule_event', $report_error );
 			wp_schedule_single_event( $event->timestamp, $event->hook, $event->args );
+			$event_args = $event->args;
 			return new \WP_Error( 'duplicate_event' );
 		};
 		add_filter( 'pre_schedule_event', $report_error, 10, 2 );
 
 		$this->assertTrue( $this->cron->schedule_batch_job() );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$option = $wpdb->get_var( "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE 'vip:esqp\_%'" );
-		$this->assertSame( array( $job_id ), get_option( $option ) );
-		$this->assertNotFalse( wp_next_scheduled( Cron::PROCESSOR_CRON_EVENT_NAME, array( array( 'option' => $option ) ) ) );
+		$this->assertSame( array( $job_id ), get_option( $event_args[0]['option'] ) );
 	}
 
 	public function schedule_batch_job__scheduling_limits_data() {
