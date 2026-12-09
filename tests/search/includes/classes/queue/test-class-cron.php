@@ -174,6 +174,18 @@ class Cron_Test extends WP_UnitTestCase {
 		$this->assertSame( array( $job_id ), get_option( $event_args[0]['option'] ) );
 	}
 
+	public function test_schedule_batch_job__deletes_batch_of_event_not_scheduled() {
+		$this->queue->queue_object( 1 );
+
+		add_filter( 'pre_schedule_event', function ( $pre, $event ) use ( &$event_args ) {
+			$event_args = $event->args;
+			return new \WP_Error( 'could_not_set' );
+		}, 10, 2 );
+
+		$this->assertWPError( $this->cron->schedule_batch_job() );
+		$this->assertFalse( get_option( $event_args[0]['option'] ) );
+	}
+
 	public function schedule_batch_job__scheduling_limits_data() {
 		return [
 			[

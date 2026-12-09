@@ -343,14 +343,17 @@ class Cron {
 
 		$args      = [ [ 'option' => $option ] ];
 		$scheduled = wp_schedule_single_event( time(), self::PROCESSOR_CRON_EVENT_NAME, $args, true );
-		// A pre_schedule_event callback can report an error for an event that was scheduled (WP Activity Log's returns
-		// null after Cron Control saved it). That event still runs and needs its job IDs.
-		if ( is_wp_error( $scheduled ) && ! wp_next_scheduled( self::PROCESSOR_CRON_EVENT_NAME, $args ) ) {
-			delete_option( $option );
-			return $scheduled;
+		// A pre_schedule_event callback that returns null after Cron Control saved the event (WP Activity Log's does) makes
+		// core schedule it again itself, which fails. That event still runs and needs its job IDs.
+		if ( is_wp_error( $scheduled ) && wp_next_scheduled( self::PROCESSOR_CRON_EVENT_NAME, $args ) ) {
+			$scheduled = true;
 		}
 
-		return true;
+		if ( is_wp_error( $scheduled ) ) {
+			delete_option( $option );
+		}
+
+		return $scheduled;
 	}
 
 	public function schedule_queue_posts_for_term_taxonomy_id( $term_taxonomy_id ) {
