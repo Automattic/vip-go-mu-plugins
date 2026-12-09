@@ -565,9 +565,10 @@ class Queue {
 	 *
 	 * @param array $job_ids Array of job objects to delete
 	 * @param string $where_status Optional status to match in WHERE clause (e.g., 'running')
+	 * @param string|null $worker Only delete rows still owned by this worker.
 	 * @return array Array of jobs deleted
 	 */
-	public function delete_jobs( $jobs, $where_status = null ) {
+	public function delete_jobs( $jobs, $where_status = null, ?string $worker = null ) {
 		global $wpdb;
 
 		$table_name = $this->schema->get_table_name();
@@ -579,6 +580,10 @@ class Queue {
 		$sql = "DELETE FROM {$table_name} WHERE `job_id` IN ( {$escaped_ids} )"; // Cannot prepare table name. @codingStandardsIgnoreLine
 		if ( null !== $where_status ) {
 			$sql .= $wpdb->prepare( ' AND `status` = %s', $where_status );
+		}
+
+		if ( null !== $worker ) {
+			$sql .= $wpdb->prepare( ' AND start_time = %s', $worker );
 		}
 
 		return $wpdb->get_results( $sql ); // Already escaped. @codingStandardsIgnoreLine
@@ -989,6 +994,49 @@ class Queue {
 	}
 
 	/**
+	 * Atomically take only jobs still owned by this event. A late event can pick up jobs released
+	 * by the sweeper until a new checkout changes their marker. A replay cannot take running jobs.
+	 */
+	public function process_claimed_jobs( array $job_ids, string $claim ): void {
+		global $wpdb;
+
+		if ( ! $job_ids ) {
+			return;
+		}
+
+		$table = $this->schema->get_table_name();
+		$ids   = implode( ',', array_map( 'intval', $job_ids ) );
+
+		// A new marker identifies exactly which rows this worker transitioned, even on a partial update.
+		$worker = gmdate( 'Y-m-d H:i:s', wp_rand( 0, time() ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$updated = $wpdb->query( $wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			"UPDATE IGNORE {$table} SET status = 'running', scheduled_time = UTC_TIMESTAMP(), start_time = %s WHERE job_id IN ({$ids}) AND start_time = %s AND status IN ('scheduled', 'queued')",
+			$worker,
+			$claim
+		) );
+		if ( ! $updated ) {
+			// Zero rows is expected for events that already ran or lost their claim.
+			if ( false === $updated ) {
+				$this->logger->log( 'warning', 'search_queue', 'Failed to mark search jobs as running', [ 'count' => count( $job_ids ) ] );
+			}
+			return;
+		}
+
+		$jobs = wp_list_filter( $this->get_jobs_by_ids( $job_ids ), [
+			'status'     => 'running',
+			'start_time' => $worker,
+		] );
+		if ( ! $jobs ) {
+			$this->logger->log( 'warning', 'search_queue', 'Could not load claimed search jobs', [ 'count' => $updated ] );
+			return;
+		}
+
+		$this->index_jobs( $jobs, $worker );
+	}
+
+	/**
 	 * Process jobs
 	 *
 	 * @param array $jobs List of jobs
@@ -1004,6 +1052,10 @@ class Queue {
 			'scheduled_time' => gmdate( 'Y-m-d H:i:s' ),
 		) );
 
+		$this->index_jobs( $jobs );
+	}
+
+	private function index_jobs( array $jobs, ?string $worker = null ): void {
 		$indexables = Indexables::factory();
 		$versioning = \Automattic\VIP\Search\Search::instance()->versioning;
 
@@ -1026,7 +1078,7 @@ class Queue {
 
 				// Nothing to index: just delete the jobs, without stats, since they weren't actually processed
 				if ( ! $ids ) {
-					$this->delete_jobs( $jobs );
+					$this->delete_jobs( $jobs, null, $worker );
 					continue;
 				}
 
@@ -1054,7 +1106,7 @@ class Queue {
 				// Mark them as done in queue. Objects that failed for a reason that may pass were already queued again by
 				// action__ep_after_bulk_index(), as new rows. Jobs free_deadlocked_jobs() handed back to the queue while the batch
 				// ran (it ran late) stay queued, to be indexed again: their row would block a failed object's.
-				$this->delete_jobs( $jobs, 'running' );
+				$this->delete_jobs( $jobs, 'running', $worker );
 
 				$versioning->reset_current_version_number( $indexable );
 			}

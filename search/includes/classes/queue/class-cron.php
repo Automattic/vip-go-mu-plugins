@@ -163,28 +163,36 @@ class Cron {
 	 *
 	 * This is the cron hook for indexing a batch of objects
 	 *
-	 * @param array $options Containing either max_id and min_id or option keys
+	 * @param array $options Exact job IDs and checkout marker, or a legacy option or ID range
 	 */
 	public function process_jobs( $options ) {
+		if ( isset( $options['job_ids'] ) ) {
+			if ( ! empty( $options['claim'] ) && is_string( $options['claim'] )
+				&& is_string( $options['job_ids'] ) && preg_match( '/^\d+(?:,\d+)*$/D', $options['job_ids'] ) ) {
+				$this->queue->process_claimed_jobs( explode( ',', $options['job_ids'] ), $options['claim'] );
+			}
+			return;
+		}
+
+		// Events scheduled before the rollout may still reference a non-autoloaded option or an ID range.
+		$jobs = [];
 		if ( ! empty( $options['option'] ) ) {
 			$job_ids = get_option( $options['option'] );
 			delete_option( $options['option'] );
 
-			// Should not normally happen
 			if ( ! is_array( $job_ids ) ) {
+				$this->queue->logger->log( 'warning', 'search_queue', 'Missing or invalid legacy search batch option', [ 'homeurl' => home_url() ] );
 				return;
 			}
 
 			$jobs = $this->queue->get_jobs_by_ids( $job_ids );
-		} else {
+		} elseif ( isset( $options['min_id'], $options['max_id'] ) ) {
 			$jobs = $this->queue->get_jobs_by_range( $options['min_id'], $options['max_id'] );
 		}
 
-		if ( empty( $jobs ) ) {
-			return;
+		if ( $jobs ) {
+			$this->queue->process_jobs( $jobs );
 		}
-
-		$this->queue->process_jobs( $jobs );
 	}
 
 	/**
@@ -328,29 +336,24 @@ class Cron {
 			return false;
 		}
 
-		$job_ids = wp_list_pluck( $jobs, 'job_id' );
+		// The checkout marker also distinguishes retries of the same IDs for cron's duplicate check.
+		$batch = [
+			'job_ids' => implode( ',', wp_list_pluck( $jobs, 'job_id' ) ),
+			'claim'   => $jobs[0]->start_time,
+		];
 
-		// Retry only a UUID collision, not a failing DB forever. Jobs checked out here are freed by the deadlock sweeper.
-		$option = false;
-		for ( $attempt = 0; $attempt < 3 && ! $option; $attempt++ ) {
-			$candidate = 'vip:esqp_' . wp_generate_uuid4();
-			$option    = add_option( $candidate, $job_ids, '', false ) ? $candidate : false;
-		}
-
-		if ( ! $option ) {
-			return new WP_Error( 'vip-search-queue-batch-option-failed', 'Could not store the job IDs for the queue processor' );
-		}
-
-		$args      = [ [ 'option' => $option ] ];
+		$args      = [ $batch ];
 		$scheduled = wp_schedule_single_event( time(), self::PROCESSOR_CRON_EVENT_NAME, $args, true );
-		// A pre_schedule_event callback that returns null after Cron Control saved the event makes core schedule it again
-		// itself, which fails. That event still runs and needs its job IDs.
+		// A later pre_schedule_event callback can report an error after Cron Control has saved the event.
 		if ( is_wp_error( $scheduled ) && wp_next_scheduled( self::PROCESSOR_CRON_EVENT_NAME, $args ) ) {
 			$scheduled = true;
 		}
 
 		if ( is_wp_error( $scheduled ) ) {
-			delete_option( $option );
+			$this->queue->logger->log( 'warning', 'search_queue', 'Failed to schedule search batch', [
+				'code'  => $scheduled->get_error_code(),
+				'count' => count( $jobs ),
+			] );
 		}
 
 		return $scheduled;
