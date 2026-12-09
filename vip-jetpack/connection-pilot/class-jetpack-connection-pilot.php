@@ -62,11 +62,6 @@ class Connection_Pilot {
 		// The hook always needs to be available so the job can remove itself if it needs to.
 		add_action( self::CRON_ACTION, array( '\Automattic\VIP\Jetpack\Connection_Pilot', 'do_cron' ) );
 
-		// Always initiate so that bot user protections remain in place.
-		if ( class_exists( 'Automattic\VIP\Jetpack\Connection_Pilot\Attendant' ) ) {
-			Connection_Pilot\Attendant::instance();
-		}
-
 		add_action( 'init', function () {
 			if ( self::should_run_connection_pilot() ) {
 				$this->init_actions();
