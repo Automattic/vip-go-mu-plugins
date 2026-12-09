@@ -34,8 +34,16 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 				'expected' => true,
 			],
 			[
-				'input'    => 'http://vip-search:9200/vip-123-post-1,vip-123-post-post-2-v1/_search',
+				'input'    => 'http://vip-search:9200/vip-123-post-1,vip-123-term-1-v2/_search',
 				'expected' => true,
+			],
+			[
+				'input'    => 'http://vip-search:9200/vip-123-post-1,vip-123-post-2/_search',
+				'expected' => new \WP_Error( 'rest_invalid_param', sprintf( '%s is not a valid allowed URL', 'url' ) ),
+			],
+			[
+				'input'    => 'http://vip-search:9200/vip-123-user/_search',
+				'expected' => new \WP_Error( 'rest_invalid_param', sprintf( '%s is not a valid allowed URL', 'url' ) ),
 			],
 			[
 				'input'    => 'http://vip-search:9200/vip-123-post-v1,vip-3456-post-2-v1/_search',

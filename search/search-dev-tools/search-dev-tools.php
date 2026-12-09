@@ -15,6 +15,7 @@
 namespace Automattic\VIP\Search\Dev_Tools;
 
 use Automattic\VIP\Search\Search;
+use Automattic\VIP\Search\Versioning;
 
 add_action( 'rest_api_init', __NAMESPACE__ . '\register_rest_routes' );
 add_action( 'admin_bar_menu', __NAMESPACE__ . '\admin_bar_node', PHP_INT_MAX );
@@ -107,8 +108,16 @@ function rest_callback( \WP_REST_Request $request ) {
  * @return boolean
  */
 function should_enable_search_dev_tools(): bool {
-	$cap = apply_filters( 'vip_search_dev_tools_cap', 'manage_options' );
-	return ( current_user_can( $cap ) || ( function_exists( 'is_debug_mode_enabled' ) && is_debug_mode_enabled() ) ) && function_exists( 'ep_get_query_log' );
+	return ( current_user_can( get_dev_tools_cap() ) || ( function_exists( 'is_debug_mode_enabled' ) && is_debug_mode_enabled() ) ) && function_exists( 'ep_get_query_log' );
+}
+
+/**
+ * Capability required to use Dev Tools.
+ *
+ * @return string
+ */
+function get_dev_tools_cap() {
+	return apply_filters( 'vip_search_dev_tools_cap', 'manage_options' );
 }
 
 /**
@@ -149,7 +158,7 @@ function rest_endpoint_url_validate_callback( $value, $request, $param ) {
 
 /**
  * Get the comma-separated index names from a URL whose path is exactly `/{index}[,{index}...]/_search`
- * with every index belonging to this site, or null for any other URL (e.g. with dot segments).
+ * with every index one the current user may search, or null for any other URL (e.g. with dot segments).
  *
  * @param mixed $url
  * @return string|null
@@ -158,7 +167,43 @@ function get_search_url_indexes( $url ): ?string {
 	$index = 'vip-' . preg_quote( (string) FILES_CLIENT_SITE_ID, '#' ) . '-[a-z0-9_-]+';
 	$path  = is_string( $url ) ? wp_parse_url( $url, PHP_URL_PATH ) : null;
 
-	return is_string( $path ) && preg_match( "#^/($index(?:,$index)*)/_search$#D", $path, $matches ) ? $matches[1] : null;
+	if ( ! is_string( $path ) || ! preg_match( "#^/($index(?:,$index)*)/_search$#D", $path, $matches ) ) {
+		return null;
+	}
+
+	foreach ( explode( ',', $matches[1] ) as $index_name ) {
+		if ( ! can_search_index( $index_name ) ) {
+			return null;
+		}
+	}
+
+	return $matches[1];
+}
+
+/**
+ * Whether the current user may search one of this environment's indexes: any of them as a super admin, otherwise
+ * a site's own index (not a global index or network alias) of the current site, or of another site where they have
+ * the Dev Tools capability.
+ *
+ * @param string $index_name Index name.
+ * @return bool
+ */
+function can_search_index( string $index_name ): bool {
+	$index_info = Versioning::parse_index_name( $index_name );
+	$blog_id    = is_wp_error( $index_info ) ? 0 : ( $index_info['blog_id'] ?? 0 );
+	if ( is_super_admin() || get_current_blog_id() === $blog_id ) {
+		return true;
+	}
+
+	// Membership also keeps switch_to_blog() away from sites that don't exist
+	if ( ! $blog_id || ! is_multisite() || ! is_user_member_of_blog( get_current_user_id(), $blog_id ) ) {
+		return false;
+	}
+
+	switch_to_blog( $blog_id );
+	$allowed = current_user_can( get_dev_tools_cap() );
+	restore_current_blog();
+	return $allowed;
 }
 
 /**

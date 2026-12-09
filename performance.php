@@ -14,3 +14,6 @@ require_once __DIR__ . '/performance/vip-tweaks.php';
 require_once __DIR__ . '/performance/do-pings.php';
 require_once __DIR__ . '/performance/media.php';
 require_once __DIR__ . '/performance/plugins.php';
+if ( file_exists( __DIR__ . '/performance/post-content-size.php' ) ) {
+	require_once __DIR__ . '/performance/post-content-size.php';
+}

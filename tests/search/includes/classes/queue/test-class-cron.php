@@ -301,6 +301,29 @@ class Cron_Test extends WP_UnitTestCase {
 		$this->assertSame( 'queued', $this->queue->get_jobs_by_ids( [ $last ] )[0]->status );
 	}
 
+	public function test_schedule_batch_job__keeps_batch_of_event_scheduled_with_error() {
+		$this->queue->queue_object( 987654 );
+		$job_id = $this->queue->get_next_job_for_object( 987654, 'post' )->job_id;
+
+		// Save the event, then report a scheduling error for the same arguments.
+		$report_error = function ( $pre, $event ) use ( &$report_error ) {
+			remove_filter( 'pre_schedule_event', $report_error );
+			wp_schedule_single_event( $event->timestamp, $event->hook, $event->args );
+			return new \WP_Error( 'duplicate_event' );
+		};
+		add_filter( 'pre_schedule_event', $report_error, 10, 2 );
+
+		$this->assertTrue( $this->cron->schedule_batch_job() );
+		$batch = [
+			'job_ids' => $job_id,
+			'claim'   => $this->queue->get_jobs_by_ids( [ $job_id ] )[0]->start_time,
+		];
+		$event = wp_get_scheduled_event( Cron::PROCESSOR_CRON_EVENT_NAME, [ $batch ] );
+		$this->assertNotFalse( $event );
+		do_action_ref_array( $event->hook, $event->args );
+		$this->assertSame( [], $this->queue->get_jobs_by_ids( [ $job_id ] ) );
+	}
+
 	public function schedule_batch_job__scheduling_limits_data() {
 		return [
 			[

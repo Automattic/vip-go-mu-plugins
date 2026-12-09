@@ -342,7 +342,13 @@ class Cron {
 			'claim'   => $jobs[0]->start_time,
 		];
 
-		$scheduled = wp_schedule_single_event( time(), self::PROCESSOR_CRON_EVENT_NAME, [ $batch ], true );
+		$args      = [ $batch ];
+		$scheduled = wp_schedule_single_event( time(), self::PROCESSOR_CRON_EVENT_NAME, $args, true );
+		// A later pre_schedule_event callback can report an error after Cron Control has saved the event.
+		if ( is_wp_error( $scheduled ) && wp_next_scheduled( self::PROCESSOR_CRON_EVENT_NAME, $args ) ) {
+			$scheduled = true;
+		}
+
 		if ( is_wp_error( $scheduled ) ) {
 			$this->queue->logger->log( 'warning', 'search_queue', 'Failed to schedule search batch', [
 				'code'  => $scheduled->get_error_code(),
