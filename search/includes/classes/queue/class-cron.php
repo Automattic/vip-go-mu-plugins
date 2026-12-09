@@ -341,7 +341,14 @@ class Cron {
 			return new WP_Error( 'vip-search-queue-batch-option-failed', 'Could not store the job IDs for the queue processor' );
 		}
 
-		$scheduled = wp_schedule_single_event( time(), self::PROCESSOR_CRON_EVENT_NAME, [ [ 'option' => $option ] ], true );
+		$args      = [ [ 'option' => $option ] ];
+		$scheduled = wp_schedule_single_event( time(), self::PROCESSOR_CRON_EVENT_NAME, $args, true );
+		// A pre_schedule_event callback that returns null after Cron Control saved the event makes core schedule it again
+		// itself, which fails. That event still runs and needs its job IDs.
+		if ( is_wp_error( $scheduled ) && wp_next_scheduled( self::PROCESSOR_CRON_EVENT_NAME, $args ) ) {
+			$scheduled = true;
+		}
+
 		if ( is_wp_error( $scheduled ) ) {
 			delete_option( $option );
 		}

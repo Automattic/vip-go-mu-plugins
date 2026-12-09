@@ -157,6 +157,35 @@ class Cron_Test extends WP_UnitTestCase {
 		} );
 	}
 
+	public function test_schedule_batch_job__keeps_batch_of_event_scheduled_with_error() {
+		$this->queue->queue_object( 1 );
+		$job_id = $this->queue->get_next_job_for_object( 1, 'post' )->job_id;
+
+		// Schedules the event but reports an error, as a callback returning null after Cron Control's does
+		$report_error = function ( $pre, $event ) use ( &$report_error, &$event_args ) {
+			remove_filter( 'pre_schedule_event', $report_error );
+			wp_schedule_single_event( $event->timestamp, $event->hook, $event->args );
+			$event_args = $event->args;
+			return new \WP_Error( 'duplicate_event' );
+		};
+		add_filter( 'pre_schedule_event', $report_error, 10, 2 );
+
+		$this->assertTrue( $this->cron->schedule_batch_job() );
+		$this->assertSame( array( $job_id ), get_option( $event_args[0]['option'] ) );
+	}
+
+	public function test_schedule_batch_job__deletes_batch_of_event_not_scheduled() {
+		$this->queue->queue_object( 1 );
+
+		add_filter( 'pre_schedule_event', function ( $pre, $event ) use ( &$event_args ) {
+			$event_args = $event->args;
+			return new \WP_Error( 'could_not_set' );
+		}, 10, 2 );
+
+		$this->assertWPError( $this->cron->schedule_batch_job() );
+		$this->assertFalse( get_option( $event_args[0]['option'] ) );
+	}
+
 	public function schedule_batch_job__scheduling_limits_data() {
 		return [
 			[
