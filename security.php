@@ -367,8 +367,13 @@ function _vip_maybe_temporary_lock_account( $username, $cache_group, $count_ip =
 		 */
 		$lock_interval = apply_filters( "vip_{$event_type}_{$lock_reason}_lockout", $default_lockout, $username );
 
-		// Attempts refused while locked count too, but don't extend the lock or report it again.
-		if ( ! wp_cache_add( CACHE_KEY_LOCK_PREFIX . $cache_keys[ "{$lock_reason}_cache_key" ], true, _vip_login_limit_type_group( $lock_reason, $cache_group ), $lock_interval ) ) { // phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined
+		$lock_key   = CACHE_KEY_LOCK_PREFIX . $cache_keys[ "{$lock_reason}_cache_key" ];
+		$lock_group = _vip_login_limit_type_group( $lock_reason, $cache_group );
+
+		// Attempts refused while locked count too, but don't extend the lock or report it again. That includes
+		// XML-RPC's own lock while the same lock for all logins, which refuses XML-RPC too, is in place.
+		$is_locked_for_all_logins = CACHE_GROUP_XMLRPC_LOGIN_LIMIT === $lock_group && wp_cache_get( $lock_key, CACHE_GROUP_LOGIN_LIMIT );
+		if ( $is_locked_for_all_logins || ! wp_cache_add( $lock_key, true, $lock_group, $lock_interval ) ) { // phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined
 			return;
 		}
 

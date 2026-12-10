@@ -462,7 +462,8 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Lockouts from other logins still apply to XML-RPC.
+	 * Lockouts from other logins still apply to XML-RPC. The XML-RPC logins they refuse don't start and report
+	 * XML-RPC's own lockout as well.
 	 */
 	public function test__other_login_lockout_applies_to_xmlrpc() {
 		$this->factory()->user->create( [
@@ -470,11 +471,14 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 			'user_pass'  => 'correct-password',
 		] );
 		$this->lock_username( $this->test_username );
+		add_filter( 'wpcom_vip_username_login_threshold', static fn() => 1 );
+		$reported = did_action( 'login_limit_exceeded' );
 		Constant_Mocker::define( 'XMLRPC_REQUEST', true );
 
 		$error = wp_authenticate( $this->test_username, 'correct-password' );
 		$this->assertWPError( $error );
 		$this->assertSame( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, $error->get_error_code() );
+		$this->assertSame( $reported, did_action( 'login_limit_exceeded' ) );
 	}
 
 	public function test__wpcom_vip_track_auth_attempt__defaults() {
