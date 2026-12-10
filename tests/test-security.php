@@ -427,8 +427,8 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Failed XML-RPC logins count against XML-RPC's own limits, so they lock the username out of XML-RPC
-	 * but not out of other logins.
+	 * Failed XML-RPC logins count against XML-RPC's own username limit, so they lock the username out of
+	 * XML-RPC but not out of other logins.
 	 */
 	public function test__xmlrpc_lockout_does_not_lock_out_other_logins() {
 		$user_id = $this->factory()->user->create( [
@@ -458,6 +458,37 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$this->lock_username( $this->test_username );
 		Constant_Mocker::define( 'XMLRPC_REQUEST', true );
 
+		$error = wp_authenticate( $this->test_username, 'correct-password' );
+		$this->assertWPError( $error );
+		$this->assertSame( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, $error->get_error_code() );
+	}
+
+	public function data_limits_xmlrpc_shares(): array {
+		return [
+			'IP address + username limit' => [ 'wpcom_vip_ip_username_login_threshold', false ],
+			'username limit on FedRAMP'   => [ 'wpcom_vip_username_login_threshold', true ],
+		];
+	}
+
+	/**
+	 * XML-RPC logins share the IP address limits with other logins, so an IP address gets no more guesses
+	 * by switching between them. FedRAMP sites share every limit.
+	 *
+	 * @dataProvider data_limits_xmlrpc_shares
+	 */
+	public function test__xmlrpc_lockout_of_shared_limit_locks_out_other_logins( string $threshold_filter, bool $is_fedramp ) {
+		$this->factory()->user->create( [
+			'user_login' => $this->test_username,
+			'user_pass'  => 'correct-password',
+		] );
+		if ( $is_fedramp ) {
+			Constant_Mocker::define( 'VIP_IS_FEDRAMP', true );
+		}
+		add_filter( $threshold_filter, static fn() => 1 );
+		Constant_Mocker::define( 'XMLRPC_REQUEST', true );
+		$this->assertWPError( wp_authenticate( $this->test_username, 'wrong-password' ) );
+
+		Constant_Mocker::undefine( 'XMLRPC_REQUEST' );
 		$error = wp_authenticate( $this->test_username, 'correct-password' );
 		$this->assertWPError( $error );
 		$this->assertSame( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, $error->get_error_code() );
