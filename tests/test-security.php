@@ -426,6 +426,50 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$this->assertWPError( $result );
 	}
 
+	/**
+	 * Failed XML-RPC logins count against XML-RPC's own limits, so guesses from many IP addresses lock the
+	 * username out of XML-RPC but not out of other logins.
+	 */
+	public function test__xmlrpc_lockout_does_not_lock_out_other_logins() {
+		$user_id = $this->factory()->user->create( [
+			'user_login' => $this->test_username,
+			'user_pass'  => 'correct-password',
+		] );
+		add_filter( 'wpcom_vip_username_login_threshold', static fn() => 3 );
+		Constant_Mocker::define( 'XMLRPC_REQUEST', true );
+
+		for ( $attempt = 1; $attempt <= 3; $attempt++ ) {
+			$_SERVER['REMOTE_ADDR'] = "203.0.113.{$attempt}"; // phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.UserControlledHeaders, WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___SERVER__REMOTE_ADDR__
+			$this->assertWPError( wp_authenticate( $this->test_username, 'wrong-password' ) );
+		}
+		$this->assertSame( 3, wp_cache_get( $this->cache_keys()['username_cache_key'], CACHE_GROUP_XMLRPC_LOGIN_LIMIT ) );
+		$this->assertFalse( wp_cache_get( $this->cache_keys()['username_cache_key'], CACHE_GROUP_LOGIN_LIMIT ) );
+
+		$_SERVER['REMOTE_ADDR'] = $this->test_ip; // phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.UserControlledHeaders, WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___SERVER__REMOTE_ADDR__
+		$error                  = wp_authenticate( $this->test_username, 'correct-password' );
+		$this->assertWPError( $error );
+		$this->assertSame( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, $error->get_error_code() );
+
+		Constant_Mocker::undefine( 'XMLRPC_REQUEST' );
+		$this->assertSame( $user_id, wp_authenticate( $this->test_username, 'correct-password' )->ID );
+	}
+
+	/**
+	 * Lockouts from other logins still apply to XML-RPC.
+	 */
+	public function test__other_login_lockout_applies_to_xmlrpc() {
+		$this->factory()->user->create( [
+			'user_login' => $this->test_username,
+			'user_pass'  => 'correct-password',
+		] );
+		$this->lock_username( $this->test_username );
+		Constant_Mocker::define( 'XMLRPC_REQUEST', true );
+
+		$error = wp_authenticate( $this->test_username, 'correct-password' );
+		$this->assertWPError( $error );
+		$this->assertSame( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, $error->get_error_code() );
+	}
+
 	public function test__wpcom_vip_track_auth_attempt__defaults() {
 		$filtered_ip = null;
 		add_filter( 'wpcom_vip_ip_login_threshold', function ( $threshold, $ip ) use ( &$filtered_ip ) {
@@ -600,6 +644,7 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 	private function clean_event_window_cache() {
 		foreach ( $this->cache_keys() as $key ) {
 			wp_cache_delete( $key, CACHE_GROUP_LOGIN_LIMIT );
+			wp_cache_delete( $key, CACHE_GROUP_XMLRPC_LOGIN_LIMIT );
 		}
 	}
 

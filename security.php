@@ -19,6 +19,7 @@ require_once __DIR__ . '/security/password.php';
 use Automattic\VIP\Utils\Context;
 
 define( 'CACHE_GROUP_LOGIN_LIMIT', 'vip_login_limit' );
+define( 'CACHE_GROUP_XMLRPC_LOGIN_LIMIT', 'vip_xmlrpc_login_limit' );
 define( 'CACHE_GROUP_LOST_PASSWORD_LIMIT', 'vip_lost_password_limit' );
 define( 'CACHE_GROUP_LOGIN_ATTEMPT', 'vip_login_limit_attempt' );
 define( 'CACHE_KEY_LOCK_PREFIX', 'locked_' );
@@ -26,7 +27,7 @@ define( 'ERROR_CODE_LOGIN_LIMIT_EXCEEDED', 'login_limit_exceeded' );
 define( 'ERROR_CODE_LOST_PASSWORD_LIMIT_EXCEEDED', 'lost_password_limit_exceeded' );
 
 // Users are network-wide, so their limits are too.
-wp_cache_add_global_groups( [ CACHE_GROUP_LOGIN_LIMIT, CACHE_GROUP_LOST_PASSWORD_LIMIT, CACHE_GROUP_LOGIN_ATTEMPT ] );
+wp_cache_add_global_groups( [ CACHE_GROUP_LOGIN_LIMIT, CACHE_GROUP_XMLRPC_LOGIN_LIMIT, CACHE_GROUP_LOST_PASSWORD_LIMIT, CACHE_GROUP_LOGIN_ATTEMPT ] );
 // The current login attempt and the accounts core found for it, kept for the current request only.
 wp_cache_add_non_persistent_groups( [ CACHE_GROUP_LOGIN_ATTEMPT ] );
 
@@ -93,6 +94,21 @@ function _vip_login_limit_username( $username ) {
 	}
 
 	return strtolower( vip_strict_sanitize_username( $username ) );
+}
+
+/**
+ * Return the cache group that the current request's login attempts count against.
+ *
+ * XML-RPC logins have their own counters and lockouts, so failed XML-RPC logins, often from bots
+ * guessing passwords, don't lock users out of wp-login.php. Lockouts from other logins still apply
+ * to XML-RPC, see wpcom_vip_login_limiter_authenticate().
+ *
+ * @internal
+ *
+ * @return string
+ */
+function _vip_login_limit_cache_group() {
+	return Context::is_xmlrpc_api() ? CACHE_GROUP_XMLRPC_LOGIN_LIMIT : CACHE_GROUP_LOGIN_LIMIT;
 }
 
 /**
@@ -168,7 +184,7 @@ function _vip_login_limit_count_other_accounts( $user, $username ) {
 
 	// The attempt as a whole succeeded, so it doesn't count against the IP address.
 	foreach ( array_diff( _vip_login_limit_attempt_logins( $username ), [ $user->user_login ] ) as $account ) {
-		wpcom_vip_track_auth_attempt( $account, CACHE_GROUP_LOGIN_LIMIT, false );
+		wpcom_vip_track_auth_attempt( $account, _vip_login_limit_cache_group(), false );
 	}
 
 	return $user;
@@ -420,18 +436,20 @@ function wpcom_vip_login_limiter( $username, $error ) {
 
 	// Count the attempt against each account core checked the password of, usually one, or else the username as entered,
 	// and once against the IP address.
-	$accounts = _vip_login_limit_attempt_logins( $username );
+	$accounts    = _vip_login_limit_attempt_logins( $username );
+	$cache_group = _vip_login_limit_cache_group();
 	foreach ( $accounts ? $accounts : [ $username ] as $i => $account ) {
-		wpcom_vip_track_auth_attempt( $account, CACHE_GROUP_LOGIN_LIMIT, 0 === $i );
+		wpcom_vip_track_auth_attempt( $account, $cache_group, 0 === $i );
 	}
 }
 add_action( 'wp_login_failed', 'wpcom_vip_login_limiter', 10, 2 );
 
 function wpcom_vip_login_limiter_on_success( $username ) {
-	$cache_keys = _vip_login_cache_keys( $username );
+	$cache_keys  = _vip_login_cache_keys( $username );
+	$cache_group = _vip_login_limit_cache_group();
 
-	wp_cache_decr( $cache_keys['ip_username_cache_key'], 1, CACHE_GROUP_LOGIN_LIMIT );
-	wp_cache_decr( $cache_keys['ip_cache_key'], 1, CACHE_GROUP_LOGIN_LIMIT );
+	wp_cache_decr( $cache_keys['ip_username_cache_key'], 1, $cache_group );
+	wp_cache_decr( $cache_keys['ip_cache_key'], 1, $cache_group );
 }
 add_action( 'wp_login', 'wpcom_vip_login_limiter_on_success' );
 
@@ -505,10 +523,14 @@ function wpcom_vip_login_limiter_authenticate( $user, $username, $password ) {
 	// A restricted account's limits stay with the username as entered, as in _vip_login_limit_check_user().
 	$logged_in = $user instanceof WP_User && ! wpcom_vip_is_restricted_username( $user->user_login );
 	$accounts  = $logged_in ? [ $user->user_login ] : _vip_login_limit_attempt_logins( $username );
+	// XML-RPC lockouts apply to XML-RPC only, but every login, XML-RPC included, gets the other lockouts.
+	$cache_groups = array_unique( [ CACHE_GROUP_LOGIN_LIMIT, _vip_login_limit_cache_group() ] );
 	foreach ( array_unique( array_merge( [ $username ], $accounts ) ) as $account ) {
-		$is_login_limited = wpcom_vip_username_is_limited( $account, CACHE_GROUP_LOGIN_LIMIT );
-		if ( is_wp_error( $is_login_limited ) ) {
-			return $is_login_limited;
+		foreach ( $cache_groups as $cache_group ) {
+			$is_login_limited = wpcom_vip_username_is_limited( $account, $cache_group );
+			if ( is_wp_error( $is_login_limited ) ) {
+				return $is_login_limited;
+			}
 		}
 	}
 
@@ -605,6 +627,7 @@ function wpcom_vip_username_is_limited( $username, $cache_group ) {
 				return new WP_Error( ERROR_CODE_LOST_PASSWORD_LIMIT_EXCEEDED, __( 'You have exceeded the password reset limit.  Please wait a few minutes and try again.' ) );
 
 			case CACHE_GROUP_LOGIN_LIMIT:
+			case CACHE_GROUP_XMLRPC_LOGIN_LIMIT:
 				return new WP_Error( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, __( 'You have exceeded the login limit.  Please wait a few minutes and try again.' ) );
 
 		}
