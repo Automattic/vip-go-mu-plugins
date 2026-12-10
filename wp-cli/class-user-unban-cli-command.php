@@ -123,7 +123,7 @@ final class User_Unban_CLI_Command extends WPCOM_VIP_CLI_Command {
 	 */
 	private static function delete_limits( array $keys ): void {
 		foreach ( $keys as $key ) {
-			foreach ( [ CACHE_GROUP_LOGIN_LIMIT, CACHE_GROUP_LOST_PASSWORD_LIMIT ] as $group ) {
+			foreach ( [ CACHE_GROUP_LOGIN_LIMIT, CACHE_GROUP_XMLRPC_LOGIN_LIMIT, CACHE_GROUP_LOST_PASSWORD_LIMIT ] as $group ) {
 				wp_cache_delete( $key, $group );
 				wp_cache_delete( CACHE_KEY_LOCK_PREFIX . $key, $group );
 			}
