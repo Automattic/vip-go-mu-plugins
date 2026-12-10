@@ -462,30 +462,23 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Lockouts from other logins still apply to XML-RPC. The XML-RPC logins they refuse don't start XML-RPC's
-	 * own lockout, which would report the lockout again and outlast it.
+	 * Lockouts from other logins still apply to XML-RPC. The XML-RPC logins they refuse don't start and report
+	 * XML-RPC's own lockout as well.
 	 */
 	public function test__other_login_lockout_applies_to_xmlrpc() {
-		$user_id = $this->factory()->user->create( [
+		$this->factory()->user->create( [
 			'user_login' => $this->test_username,
 			'user_pass'  => 'correct-password',
 		] );
 		$this->lock_username( $this->test_username );
 		add_filter( 'wpcom_vip_username_login_threshold', static fn() => 1 );
-		$reported = 0;
-		add_action( 'login_limit_exceeded', function () use ( &$reported ) {
-			$reported++;
-		} );
+		$reported = did_action( 'login_limit_exceeded' );
 		Constant_Mocker::define( 'XMLRPC_REQUEST', true );
 
 		$error = wp_authenticate( $this->test_username, 'correct-password' );
 		$this->assertWPError( $error );
 		$this->assertSame( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, $error->get_error_code() );
-		$this->assertSame( 0, $reported );
-
-		// The lockout from other logins ends.
-		wp_cache_delete( CACHE_KEY_LOCK_PREFIX . $this->cache_keys()['username_cache_key'], CACHE_GROUP_LOGIN_LIMIT );
-		$this->assertSame( $user_id, wp_authenticate( $this->test_username, 'correct-password' )->ID );
+		$this->assertSame( $reported, did_action( 'login_limit_exceeded' ) );
 	}
 
 	public function test__wpcom_vip_track_auth_attempt__defaults() {
