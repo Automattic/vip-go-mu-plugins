@@ -436,10 +436,9 @@ function wpcom_vip_login_limiter( $username, $error ) {
 
 	// Count the attempt against each account core checked the password of, usually one, or else the username as entered,
 	// and once against the IP address.
-	$accounts    = _vip_login_limit_attempt_logins( $username );
-	$cache_group = _vip_login_limit_cache_group();
+	$accounts = _vip_login_limit_attempt_logins( $username );
 	foreach ( $accounts ? $accounts : [ $username ] as $i => $account ) {
-		wpcom_vip_track_auth_attempt( $account, $cache_group, 0 === $i );
+		wpcom_vip_track_auth_attempt( $account, _vip_login_limit_cache_group(), 0 === $i );
 	}
 }
 add_action( 'wp_login_failed', 'wpcom_vip_login_limiter', 10, 2 );
