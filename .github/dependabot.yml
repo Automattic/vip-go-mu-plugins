@@ -1,7 +1,21 @@
+# Updates are batched into as few PRs as possible:
+# - all minor and patch updates for a directory arrive in one weekly `minor-and-patch` PR;
+# - the named groups take only majors, keeping packages that must move together in one PR;
+# - security fixes for a directory arrive in one `security-updates` PR per Dependabot run;
+# - GitHub Actions updates for all three directories arrive in one weekly `github-actions` PR.
+# Groups with different `update-types` do not compete, so a package can be in `minor-and-patch` and a
+# named group at once.
+#
+# To move one package out of the `minor-and-patch` PR into its own (e.g. it breaks CI), add it to the
+# group's `exclude-patterns`. Dependabot then opens a separate PR for it and leaves it out of the batch.
+# Remove the exclusion once that PR merges.
 version: 2
 
 updates:
-  - directory: /
+  - directories:
+      - /
+      - /.github/actions/prepare-source
+      - /.github/actions/run-wp-tests
     package-ecosystem: github-actions
     schedule:
       interval: weekly
@@ -9,24 +23,10 @@ updates:
       - '[Status] Needs Review'
       - '[Status] No files to Deploy'
       - '[Type] Maintenance'
-
-  - directory: /.github/actions/prepare-source
-    package-ecosystem: github-actions
-    schedule:
-      interval: weekly
-    labels:
-      - '[Status] Needs Review'
-      - '[Status] No files to Deploy'
-      - '[Type] Maintenance'
-
-  - directory: /.github/actions/run-wp-tests
-    package-ecosystem: github-actions
-    schedule:
-      interval: weekly
-    labels:
-      - '[Status] Needs Review'
-      - '[Status] No files to Deploy'
-      - '[Type] Maintenance'
+    groups:
+      github-actions:
+        patterns:
+          - '*'
 
   - directory: /__tests__/e2e/
     package-ecosystem: npm
@@ -36,6 +36,15 @@ updates:
     labels:
       - '[Status] Needs Review'
       - '[Status] No files to Deploy'
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns:
+          - '*'
+      minor-and-patch:
+        patterns:
+          - '*'
+        update-types: ['minor', 'patch']
 
   - directory: /search/search-dev-tools/
     package-ecosystem: npm
@@ -45,16 +54,19 @@ updates:
     labels:
       - '[Status] Needs Review'
     groups:
+      security-updates:
+        applies-to: security-updates
+        patterns:
+          - '*'
+      minor-and-patch:
+        patterns:
+          - '*'
+        update-types: ['minor', 'patch']
       babel:
-        applies-to: version-updates
+        update-types: ['major']
         patterns:
-        - "@babel*"
-        - "babel-*"
-      eslint:
-        applies-to: version-updates
-        patterns:
-        - "eslint"
-        - "eslint-*"
+          - '@babel/*'
+          - 'babel-*'
 
   - directory: /
     package-ecosystem: composer
@@ -63,3 +75,12 @@ updates:
     versioning-strategy: increase-if-necessary
     labels:
       - '[Status] Needs Review'
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns:
+          - '*'
+      minor-and-patch:
+        patterns:
+          - '*'
+        update-types: ['minor', 'patch']
