@@ -118,9 +118,25 @@ class HealthJob {
 			return;
 		}
 
+		if ( \ElasticPress\Utils\is_indexing() ) {
+			return;
+		}
+
+		// A missing post index must not hide a broken term or user index. Cron never switches versions.
+		foreach ( $this->health->inspect_mappings() as $result ) {
+			if ( 'compatible' !== $result['status'] ) {
+				\Automattic\VIP\Logstash\log2logstash( [
+					'severity' => 'warning',
+					'feature'  => 'search_mapping_validation',
+					'message'  => 'Search index mapping needs review',
+					'extra'    => $result,
+				] );
+			}
+		}
+
 		$post_indexable = $this->indexables->get( 'post' );
 		// Don't run the checks if the index is not built or is indexing.
-		if ( ! $post_indexable || ! $post_indexable->index_exists() || \ElasticPress\Utils\is_indexing() ) {
+		if ( ! $post_indexable || ! $post_indexable->index_exists() ) {
 			return;
 		}
 

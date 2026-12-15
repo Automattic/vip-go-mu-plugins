@@ -3,6 +3,7 @@
 namespace Automattic\VIP\Search;
 
 require_once __DIR__ . '/class-settingshealthjob.php';
+require_once __DIR__ . '/class-indexmutationlock.php';
 
 use ElasticPress\Indexable;
 use ElasticPress\Indexables;
@@ -247,6 +248,38 @@ class Versioning {
 		return array_map( array( $this, 'normalize_version' ), $versions[ $slug ] );
 	}
 
+	/** Check the version snapshot against the primary while holding the mutation lock. */
+	public function versions_are_current( Indexable $indexable ): bool {
+		global $wpdb;
+
+		$key    = $indexable->global ? self::INDEX_VERSIONS_OPTION_GLOBAL : self::INDEX_VERSIONS_OPTION;
+		$cached = $indexable->global ? get_site_option( $key, [] ) : get_option( $key, [] );
+		// A long CLI run can still see old option values in its process-local cache.
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery -- Compare with the primary under the mutation lock.
+		if ( is_multisite() && $indexable->global ) {
+			$rows = $wpdb->get_col( $wpdb->prepare( "SELECT meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = %s LIMIT 2 FOR UPDATE", get_current_network_id(), $key ) );
+			if ( count( $rows ) > 1 ) {
+				return false;
+			}
+			$value = $rows[0] ?? null;
+		} else {
+			$value = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM $wpdb->options WHERE option_name = %s FOR UPDATE", $key ) );
+		}
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery
+		$stored = null === $value ? [] : maybe_unserialize( $value );
+		return ! $wpdb->last_error && is_array( $cached ) && $cached === $stored;
+	}
+
+	/** A worker that started before activation must not overwrite it or delete the new active index. */
+	private function with_version_lock( Indexable $indexable, callable $operation ) {
+		return IndexMutationLock::run( function () use ( $indexable, $operation ) {
+			if ( ! $this->versions_are_current( $indexable ) ) {
+				return new WP_Error( 'es-stale-versions', 'Index versions changed in another process. Retry the command.' );
+			}
+			return $operation();
+		}, (bool) $indexable->global );
+	}
+
 	private function versions_array_has_slug( $versions, $slug ) {
 		return is_array( $versions ) && isset( $versions[ $slug ] ) && is_array( $versions[ $slug ] ) && ! empty( $versions[ $slug ] );
 	}
@@ -420,9 +453,57 @@ class Versioning {
 	 * Add new index version
 	 *
 	 * @param \ElasticPress\Indexable $indexable The Indexable for which to create a new version
+	 * @param IndexMapping|null $inspector Verify ownership and return the physical target for automatic repairs.
 	 * @return array|WP_Error Array of new version if successfully added, WP_Error if not.
 	 */
-	public function add_version( Indexable $indexable ) {
+	public function add_version( Indexable $indexable, ?IndexMapping $inspector = null ) {
+		return $this->with_version_lock( $indexable, function () use ( $indexable, $inspector ) {
+			return $this->add_version_locked( $indexable, $inspector );
+		} );
+	}
+
+	/**
+	 * A successful PUT can outlive the worker or its validation requests. Only
+	 * resume a physical candidate bearing our one-use creation ID, never one
+	 * that happened to exist under the same version number.
+	 */
+	private function recover_candidate( string $name, string $token ) {
+		$response = \ElasticPress\Elasticsearch::factory()->remote_request(
+			$name . '?filter_path=error,*.aliases,*.mappings._meta.vip_creation_id',
+			[ 'method' => 'GET' ], [], 'get_mapping'
+		);
+		$code     = wp_remote_retrieve_response_code( $response );
+		$body     = json_decode( wp_remote_retrieve_body( $response ), true );
+		if ( 404 === $code && 'index_not_found_exception' === ( $body['error']['type'] ?? null ) && ( $body['error']['index'] ?? null ) === $name ) {
+			return false;
+		}
+		if ( 200 !== $code || ! empty( $body[ $name ]['aliases'] ) || ( $body[ $name ]['mappings']['_meta']['vip_creation_id'] ?? null ) !== $token ) {
+			return new WP_Error( 'es-candidate-unverified', "Cannot confirm ownership of $name. Check the physical index before retrying." );
+		}
+		return true;
+	}
+
+	private function create_candidate( Indexable $indexable, string $name, string $key ) {
+		$token = wp_generate_uuid4();
+		$saved = $indexable->global ? update_site_option( $key, $token ) : update_option( $key, $token, false );
+		if ( ! $saved ) {
+			return new WP_Error( 'es-marker-failed', "Could not record pending creation of $name." );
+		}
+		$stamp = static function ( $mapping, $index ) use ( $name, $token ) {
+			if ( $name === $index && is_array( $mapping ) ) {
+				$mapping['mappings']['_meta']['vip_creation_id'] = $token;
+			}
+			return $mapping;
+		};
+		add_filter( 'ep_config_mapping', $stamp, PHP_INT_MAX, 2 );
+		try {
+			return $indexable->put_mapping();
+		} finally {
+			remove_filter( 'ep_config_mapping', $stamp, PHP_INT_MAX );
+		}
+	}
+
+	private function add_version_locked( Indexable $indexable, ?IndexMapping $inspector ) {
 		$versions = $this->get_versions( $indexable );
 
 		$new_version_number = $this->get_next_version_number( $versions );
@@ -451,23 +532,42 @@ class Versioning {
 			'activated_time' => null,
 		);
 
-		$versions[ $new_version_number ] = $new_version;
-
-		$result = $this->update_versions( $indexable, $versions );
-
-		if ( true !== $result ) {
-			return new WP_Error( 'es-update-versions-failed', 'Failed updating versions with new version' );
-		}
-
-		// Setup the index + mapping so that it's available for immediate use (as changes will start getting replicated here)
-		$new_index = $this->create_versioned_index_with_mapping( $indexable, $new_version_number );
-		if ( ! $new_index ) {
-			return new WP_Error( 'es-create-new-index-failed', 'Unable to properly create new index with mapping' );
-		} elseif ( is_wp_error( $new_index ) ) {
-			return $new_index;
-		}
-
+		// Keep the candidate process-local until ES acknowledges our create. Publishing it
+		// earlier lets queue replication and cleanup target an unrelated, pre-existing index.
 		$new_index_name = $this->get_index_name( $indexable, $new_version_number );
+		$key            = 'vip_search_pending_version_' . md5( $new_index_name );
+		$token          = $indexable->global ? get_site_option( $key ) : get_option( $key );
+		$recover        = $token ? $this->recover_candidate( $new_index_name, $token ) : false;
+		if ( is_wp_error( $recover ) ) {
+			return $recover;
+		}
+
+		$previous = $this->current_index_version_by_type;
+		$this->current_index_version_by_type[ $indexable->slug ] = $new_version_number;
+		try {
+			if ( $inspector && ! $recover ) {
+				$before = $inspector->inspect( $indexable );
+				if ( is_wp_error( $before ) ) {
+					return $before;
+				}
+				if ( 'missing' !== $before['status'] || $before['index'] !== $new_index_name ) {
+					return new WP_Error( 'es-candidate-exists', "Cannot claim {$before['index']}. Check for untracked indices." );
+				}
+			}
+			$created = $recover ? true : $this->create_candidate( $indexable, $new_index_name, $key );
+			if ( true !== $created ) {
+				return is_wp_error( $created ) ? $created : new WP_Error( 'es-create-new-index-failed', 'Unable to create a new index with mapping. Check for a conflicting index.' );
+			}
+			if ( $inspector ) {
+				$target = $inspector->inspect( $indexable, true );
+				if ( is_wp_error( $target ) || $target['index'] !== $new_index_name || 'compatible' !== $target['status'] || $target['aliases'] || empty( $target['uuid'] ) ) {
+					return new WP_Error( 'es-invalid-target', "Could not verify new index $new_index_name. Check the physical index before retrying." );
+				}
+			}
+		} finally {
+			$this->current_index_version_by_type = $previous;
+		}
+
 		if ( ! \ElasticPress\Elasticsearch::factory()->index_exists( $new_index_name ) ) {
 			return new WP_Error( 'es-new-index-non-existence', sprintf( 'New index "%s" does not exist', $new_index_name ) );
 		}
@@ -477,6 +577,20 @@ class Versioning {
 			if ( ! $is_mapping_ok ) {
 				return new WP_Error( 'es-bad-mapping-new-index', sprintf( 'Validation for new index "%s" with correct mapping failed', $new_index_name ) );
 			}
+		}
+
+		$versions[ $new_version_number ] = $new_version;
+		if ( ! $this->update_versions( $indexable, $versions ) ) {
+			return new WP_Error( 'es-update-versions-failed', "Failed to register $new_index_name. Inspect the untracked index before retrying." );
+		}
+		if ( $indexable->global ) {
+			delete_site_option( $key );
+		} else {
+			delete_option( $key );
+		}
+		if ( $inspector ) {
+			// Only the caller needs the creation snapshot. Never persist it as version data.
+			$new_version['target'] = $target;
 		}
 
 		return $new_version;
@@ -536,6 +650,13 @@ class Versioning {
 	 * @return bool Boolean indicating if the version information was saved successfully or not
 	 */
 	public function update_versions( Indexable $indexable, $versions ) {
+		$result = $this->with_version_lock( $indexable, function () use ( $indexable, $versions ) {
+			return $this->update_versions_locked( $indexable, $versions );
+		} );
+		return true === $result;
+	}
+
+	private function update_versions_locked( Indexable $indexable, $versions ) {
 		if ( $indexable->global ) {
 			$current_versions = get_site_option( self::INDEX_VERSIONS_OPTION_GLOBAL, array() );
 		} else {
@@ -590,6 +711,12 @@ class Versioning {
 	 * @return bool|WP_Error Boolean indicating success, or WP_Error on error
 	 */
 	public function activate_version( Indexable $indexable, $version_number ) {
+		return $this->with_version_lock( $indexable, function () use ( $indexable, $version_number ) {
+			return $this->activate_version_locked( $indexable, $version_number );
+		} );
+	}
+
+	private function activate_version_locked( Indexable $indexable, $version_number ) {
 		$version_number = $this->normalize_version_number( $indexable, $version_number );
 
 		if ( is_wp_error( $version_number ) ) {
@@ -630,6 +757,12 @@ class Versioning {
 	 * @return bool|WP_Error Boolean indicating success, or WP_Error on error
 	 */
 	public function deactivate_version( Indexable $indexable, $version_number ) {
+		return $this->with_version_lock( $indexable, function () use ( $indexable, $version_number ) {
+			return $this->deactivate_version_locked( $indexable, $version_number );
+		} );
+	}
+
+	private function deactivate_version_locked( Indexable $indexable, $version_number ) {
 		$version_number = $this->normalize_version_number( $indexable, $version_number );
 
 		if ( is_wp_error( $version_number ) ) {
@@ -664,6 +797,12 @@ class Versioning {
 	 * @return bool|WP_Error Boolean indicating success, or WP_Error on error
 	 */
 	public function delete_version( Indexable $indexable, $version_number ) {
+		return $this->with_version_lock( $indexable, function () use ( $indexable, $version_number ) {
+			return $this->delete_version_locked( $indexable, $version_number );
+		} );
+	}
+
+	private function delete_version_locked( Indexable $indexable, $version_number ) {
 		$version_number = $this->normalize_version_number( $indexable, $version_number );
 
 		if ( is_wp_error( $version_number ) ) {
