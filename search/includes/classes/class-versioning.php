@@ -1075,7 +1075,7 @@ class Versioning {
 		return $version_objects_indexed_by_number;
 	}
 
-	public function parse_index_name( $index_name ) {
+	public static function parse_index_name( $index_name ) {
 		$index_info  = [];
 		$index_parts = explode( '-', $index_name );
 

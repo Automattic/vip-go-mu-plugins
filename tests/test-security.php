@@ -426,6 +426,61 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$this->assertWPError( $result );
 	}
 
+	public function data_xmlrpc_lockouts(): array {
+		return [
+			'username limit'              => [ 'wpcom_vip_username_login_threshold', false, false ],
+			'IP address + username limit' => [ 'wpcom_vip_ip_username_login_threshold', false, true ],
+			'username limit on FedRAMP'   => [ 'wpcom_vip_username_login_threshold', true, true ],
+		];
+	}
+
+	/**
+	 * Failed XML-RPC logins lock the username out of XML-RPC. Only XML-RPC's own username limit leaves other
+	 * logins alone: the IP address limits are shared with them, so an IP address gets no more guesses by
+	 * switching between them, and FedRAMP sites share every limit.
+	 *
+	 * @dataProvider data_xmlrpc_lockouts
+	 */
+	public function test__xmlrpc_lockout_locks_out_other_logins_only_on_shared_limits( string $threshold_filter, bool $is_fedramp, bool $locks_out_other_logins ) {
+		$this->factory()->user->create( [
+			'user_login' => $this->test_username,
+			'user_pass'  => 'correct-password',
+		] );
+		if ( $is_fedramp ) {
+			Constant_Mocker::define( 'VIP_IS_FEDRAMP', true );
+		}
+		add_filter( $threshold_filter, static fn() => 1 );
+		Constant_Mocker::define( 'XMLRPC_REQUEST', true );
+
+		$this->assertWPError( wp_authenticate( $this->test_username, 'wrong-password' ) );
+		$error = wp_authenticate( $this->test_username, 'correct-password' );
+		$this->assertWPError( $error );
+		$this->assertSame( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, $error->get_error_code() );
+
+		Constant_Mocker::undefine( 'XMLRPC_REQUEST' );
+		$this->assertSame( $locks_out_other_logins, is_wp_error( wp_authenticate( $this->test_username, 'correct-password' ) ) );
+	}
+
+	/**
+	 * Lockouts from other logins still apply to XML-RPC. The XML-RPC logins they refuse don't start and report
+	 * XML-RPC's own lockout as well.
+	 */
+	public function test__other_login_lockout_applies_to_xmlrpc() {
+		$this->factory()->user->create( [
+			'user_login' => $this->test_username,
+			'user_pass'  => 'correct-password',
+		] );
+		$this->lock_username( $this->test_username );
+		add_filter( 'wpcom_vip_username_login_threshold', static fn() => 1 );
+		$reported = did_action( 'login_limit_exceeded' );
+		Constant_Mocker::define( 'XMLRPC_REQUEST', true );
+
+		$error = wp_authenticate( $this->test_username, 'correct-password' );
+		$this->assertWPError( $error );
+		$this->assertSame( ERROR_CODE_LOGIN_LIMIT_EXCEEDED, $error->get_error_code() );
+		$this->assertSame( $reported, did_action( 'login_limit_exceeded' ) );
+	}
+
 	public function test__wpcom_vip_track_auth_attempt__defaults() {
 		$filtered_ip = null;
 		add_filter( 'wpcom_vip_ip_login_threshold', function ( $threshold, $ip ) use ( &$filtered_ip ) {
@@ -600,6 +655,7 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 	private function clean_event_window_cache() {
 		foreach ( $this->cache_keys() as $key ) {
 			wp_cache_delete( $key, CACHE_GROUP_LOGIN_LIMIT );
+			wp_cache_delete( $key, CACHE_GROUP_XMLRPC_LOGIN_LIMIT );
 		}
 	}
 

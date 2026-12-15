@@ -160,4 +160,35 @@ class VIP_Go_Jetpack_Test extends WP_UnitTestCase {
 			),
 		);
 	}
+
+	public function test__removed_jetpack_search_page__redirects_admins_to_configure_page() {
+		global $pagenow, $submenu, $_parent_pages, $_registered_pages;
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+		$globals      = [ $pagenow, $submenu, $_parent_pages, $_registered_pages ];
+		$pagenow      = 'admin.php';
+		$_GET['page'] = 'jetpack-search';
+
+		// Jetpack registers the Search customization page at priority 999 when connected on a plan with Instant Search.
+		add_action( 'admin_menu', function () {
+			add_submenu_page( '', 'Jetpack Search', 'Search', 'manage_options', 'jetpack-search-configure' );
+		}, 999 );
+		// Needs Jetpack, which the tests don't load.
+		remove_action( 'admin_menu', 'add_jetpack_menu_placeholder', 999 );
+		// Capture the redirect before other wp_redirect filters (such as VIP Support's) change it.
+		// phpcs:ignore WordPressVIPMinimum.Hooks.AlwaysReturnInFilter.TerminatingInsteadOfReturn
+		add_filter( 'wp_redirect', function ( $location ) {
+			throw new WPDieException( $location );
+		}, PHP_INT_MIN );
+
+		try {
+			do_action( 'admin_menu' );
+			$this->fail( 'Expected a redirect.' );
+		} catch ( WPDieException $e ) {
+			$this->assertSame( admin_url( 'admin.php?page=jetpack-search-configure' ), $e->getMessage() );
+		} finally {
+			[ $pagenow, $submenu, $_parent_pages, $_registered_pages ] = $globals;
+		}
+	}
 }
