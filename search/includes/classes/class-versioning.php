@@ -605,6 +605,15 @@ class Versioning {
 
 		$previous_version_number = $this->get_active_version_number( $indexable );
 
+		// Move the network alias first: if that fails, the previous version stays active and activation can be retried
+		if ( is_int( $previous_version_number ) && $previous_version_number !== $version_number ) {
+			$moved = $this->move_network_alias( $indexable, $previous_version_number, $version_number );
+
+			if ( is_wp_error( $moved ) ) {
+				return $moved;
+			}
+		}
+
 		// Mark all others as inactive, activate the new one
 		foreach ( $versions as &$version ) {
 			if ( $version_number === $version['number'] ) {
@@ -619,20 +628,16 @@ class Versioning {
 			return new WP_Error( 'failed-activating-version', sprintf( 'The index version %d failed to activate', $version_number ) );
 		}
 
-		if ( is_int( $previous_version_number ) && $previous_version_number !== $version_number ) {
-			return $this->move_network_alias( $indexable, $previous_version_number, $version_number );
-		}
-
 		return true;
 	}
 
 	/**
-	 * In network mode, if the network alias includes this site's previously active index, swap it for the newly active one.
-	 * Otherwise the site drops out of network-wide searches once the previous index is deleted.
+	 * In network mode, if the network alias includes this site's active index, swap it for the index of the version being
+	 * activated. Otherwise the site drops out of network-wide searches once the old index is deleted.
 	 *
-	 * @param \ElasticPress\Indexable $indexable The Indexable whose active version changed
-	 * @param int $from_version The previously active version
-	 * @param int $to_version The newly active version
+	 * @param \ElasticPress\Indexable $indexable The Indexable whose active version is changing
+	 * @param int $from_version The active version
+	 * @param int $to_version The version being activated
 	 * @return bool|WP_Error True on success or when there's nothing to swap
 	 */
 	private function move_network_alias( Indexable $indexable, int $from_version, int $to_version ) {
@@ -689,7 +694,7 @@ class Versioning {
 
 		return new WP_Error(
 			'failed-moving-network-alias',
-			sprintf( 'Index version %d is active, but the network alias %s still points to %s. Keep that index and run `wp vip-search recreate-network-alias`', $to_version, $alias, $from_index )
+			sprintf( 'Index version %d was not activated: the network alias %s could not be moved from %s to %s', $to_version, $alias, $from_index, $to_index )
 		);
 	}
 
@@ -1069,7 +1074,7 @@ class Versioning {
 
 	/**
 	 * @param string $cat_path A _cat API path that lists indices, such as `_cat/indices` or `_cat/aliases/<alias>`
-	 * @return string[]|WP_Error The `index` column of each row, or WP_Error if the request failed
+	 * @return string[]|WP_Error The `index` column of each row, or WP_Error if the request failed or the response isn't a list of rows
 	 */
 	private function get_cat_index_names( string $cat_path ) {
 		$response = $this->elastic_search_instance->remote_request( $cat_path . '?format=json' );
@@ -1087,18 +1092,12 @@ class Versioning {
 			);
 		}
 
-		$response_body_json = wp_remote_retrieve_body( $response );
-		$response_body      = json_decode( $response_body_json, true );
-		$found_indices      = [];
+		$response_body = json_decode( wp_remote_retrieve_body( $response ), true );
+		$found_indices = is_array( $response_body ) ? array_column( $response_body, 'index' ) : null;
 
-		if ( ! is_array( $response_body ) ) {
-			return $found_indices;
-		}
-
-		foreach ( $response_body as $index_obj ) {
-			if ( is_array( $index_obj ) && isset( $index_obj['index'] ) ) {
-				$found_indices[] = $index_obj['index'];
-			}
+		// Every row must name an index. A garbled list isn't an empty one: callers act on which indices are missing
+		if ( null === $found_indices || count( $found_indices ) !== count( $response_body ) ) {
+			return new \WP_Error( 'failed-to-fetch-indices', 'Request to fetch indices returned an unexpected response' );
 		}
 
 		return $found_indices;
