@@ -39,11 +39,7 @@ function pre_wp_load_alloptions_protections( $pre_loaded_alloptions, $force_cach
 	}
 
 	// 3) Otherwise query the DB for fresh results.
-	if ( function_exists( 'wp_autoload_values_to_autoload' ) ) {
-		$values = wp_autoload_values_to_autoload();
-	} else {
-		$values = [ 'yes' ];
-	}
+	$values = wp_autoload_values_to_autoload();
 
 	/** @var string[] $values */
 
