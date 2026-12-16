@@ -1355,11 +1355,6 @@ if ( ! function_exists( 'wpcom_vip_get_page_by_title' ) ) {
 	 * @link https://docs.wpvip.com/technical-references/caching/uncached-functions/ Uncached Functions
 	 */
 	function wpcom_vip_get_page_by_title( $title, $output = OBJECT, $post_type = 'page' ) {
-		global $wp_version;
-		if ( version_compare( $wp_version, '6.2', '<' ) ) {
-			_deprecated_function( __FUNCTION__, '6.2', 'WP_Query' );
-		}
-
 		$cache_key = $post_type . '_' . sanitize_key( $title );
 		$page_id   = wp_cache_get( $cache_key, 'get_page_by_title' );
 
