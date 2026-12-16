@@ -78,8 +78,8 @@ class Search_Test extends WP_UnitTestCase {
 			'version 1, global index'           => array( 1, null, 'vip-123-post' ),
 			'version 0, global index'           => array( 0, null, 'vip-123-post' ),
 			'version 2, global index'           => array( 2, null, 'vip-123-post-v2' ),
-			'version 1, blog id'                => array( 1, 2, 'vip-123-post-2' ),
-			'version 2, blog id'                => array( 2, 2, 'vip-123-post-2-v2' ),
+			'version 1, blog id'                => array( 1, 1, 'vip-123-post-1' ),
+			'version 2, blog id'                => array( 2, 1, 'vip-123-post-1-v2' ),
 			'non-integer version, global index' => array( null, null, 'vip-123-post' ),
 		);
 	}

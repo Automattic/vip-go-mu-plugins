@@ -1563,14 +1563,14 @@ class Versioning_Test extends WP_UnitTestCase {
 					'response' => [ 'code' => 200 ],
 					'body'     => 'malformed_body',
 				],
-				[],
+				new WP_Error( 'failed-to-fetch-indices', 'Request to fetch indices returned an unexpected response' ),
 			],
 			[
 				[
 					'response' => [ 'code' => 200 ],
 					'body'     => '{"valid_json": "with_invalid_structure"}',
 				],
-				[],
+				new WP_Error( 'failed-to-fetch-indices', 'Request to fetch indices returned an unexpected response' ),
 			],
 			[
 				[
