@@ -89,6 +89,8 @@ jobs:
           - { wp: 6.9.x,   ms: 'yes', jp: 'yes', php: '8.3', phpunit: '' }
           - { wp: 7.0.x,   ms: 'no',  jp: 'yes', php: '8.3', phpunit: '' }
           - { wp: 7.0.x,   ms: 'yes', jp: 'yes', php: '8.3', phpunit: '' }
+          - { wp: 7.1.x,   ms: 'no',  jp: 'yes', php: '8.3', phpunit: '' }
+          - { wp: 7.1.x,   ms: 'yes', jp: 'yes', php: '8.3', phpunit: '' }
           - { wp: latest,  ms: 'no',  jp: 'yes', php: '8.3', phpunit: '', coverage: 'yes' }
           - { wp: latest,  ms: 'yes', jp: 'yes', php: '8.3', phpunit: '', coverage: 'yes' }
           - { wp: nightly, ms: 'no',  jp: 'yes', php: '8.3', phpunit: '' }
