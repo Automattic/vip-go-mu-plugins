@@ -1092,11 +1092,24 @@ class Versioning {
 			);
 		}
 
-		$response_body = json_decode( wp_remote_retrieve_body( $response ), true );
-		$found_indices = is_array( $response_body ) ? array_column( $response_body, 'index' ) : null;
+		// Decode JSON objects as objects, so `{}` can't pass for an empty list
+		$response_body = json_decode( wp_remote_retrieve_body( $response ) );
+		$is_valid      = is_array( $response_body );
+		$found_indices = [];
 
 		// Every row must name an index. A garbled list isn't an empty one: callers act on which indices are missing
-		if ( null === $found_indices || count( $found_indices ) !== count( $response_body ) ) {
+		foreach ( $is_valid ? $response_body : [] as $row ) {
+			$index    = $row->index ?? null;
+			$is_valid = is_string( $index ) && '' !== $index;
+
+			if ( ! $is_valid ) {
+				break;
+			}
+
+			$found_indices[] = $index;
+		}
+
+		if ( ! $is_valid ) {
 			return new \WP_Error( 'failed-to-fetch-indices', 'Request to fetch indices returned an unexpected response' );
 		}
 
