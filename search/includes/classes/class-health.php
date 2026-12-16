@@ -23,6 +23,10 @@ class Health {
 		'datetime',
 		'date',
 		'time',
+
+		// JSON copy of each term's fields, which are compared on their own. Since ElasticPress 4.5 it always has
+		// term_order 0, so documents indexed before then would all differ
+		'facet',
 	);
 	const INDEX_SETTINGS_HEALTH_MONITORED_KEYS = array(
 		'index.max_result_window',
