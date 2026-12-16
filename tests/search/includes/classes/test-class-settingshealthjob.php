@@ -84,6 +84,7 @@ class SettingsHealthJob_Test extends WP_UnitTestCase {
 		];
 
 		$indexables_mock = $this->createMock( Indexables::class );
+		$indexables_mock->method( 'is_active' )->willReturn( true );
 		$indexables_mock->method( 'get' )->willReturn( $error );
 
 		$stub = $this->stub_job();
@@ -114,6 +115,7 @@ class SettingsHealthJob_Test extends WP_UnitTestCase {
 		];
 
 		$indexables_mock = $this->createMock( Indexables::class );
+		$indexables_mock->method( 'is_active' )->willReturn( true );
 		$indexables_mock->method( 'get' )->willReturn( $this->createMock( Indexable::class ) );
 
 		$versioning_mock = $this->getMockBuilder( Versioning::class )

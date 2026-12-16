@@ -225,7 +225,7 @@ class SettingsHealthJob {
 			}
 
 			/** @var Indexable|bool|WP_Error */
-			$indexable = $this->indexables->get( $indexable_slug );
+			$indexable = $this->indexables->is_active( $indexable_slug ) ? $this->indexables->get( $indexable_slug ) : false;
 
 			if ( is_wp_error( $indexable ) || ! $indexable ) {
 				$error_message = is_wp_error( $indexable ) ? /** @var WP_Error $indexable */ $indexable->get_error_message() : 'Indexable not found';
@@ -398,7 +398,7 @@ class SettingsHealthJob {
 			add_option( self::BUILD_LOCK_NAME, time() ); // Set lock for starting build.
 		}
 
-		$indexable = $this->indexables->get( $indexable_slug );
+		$indexable = $this->indexables->is_active( $indexable_slug ) ? $this->indexables->get( $indexable_slug ) : false;
 		if ( ! $indexable ) {
 			$indexable = new WP_Error( 'indexable-not-found', sprintf( 'Indexable %s not found - is the feature active?', $indexable_slug ) );
 		}
