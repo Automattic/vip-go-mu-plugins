@@ -2766,7 +2766,9 @@ class Search {
 
 	/**
 	 * Answers the ep_indexable site meta, which ElasticPress\Utils\is_site_indexable() reads since ElasticPress 4.7.0,
-	 * the same way as the blog option: from whether the site's index exists.
+	 * like get_blog_option() did before: for the current site its own option, so network mode doesn't ask Elasticsearch
+	 * on every request (do_not_sync_if_no_index() still stops syncing without an index), and for other sites whether
+	 * their index exists.
 	 *
 	 * @param mixed  $value     Null, or the value another filter returned.
 	 * @param int    $site_id   The site ID.
@@ -2779,7 +2781,11 @@ class Search {
 			return $value;
 		}
 
-		$indexable = $this->filter__blog_option_ep_indexable( 'yes', $site_id );
+		if ( get_current_blog_id() === (int) $site_id ) {
+			$indexable = get_option( 'ep_indexable', 'yes' );
+		} else {
+			$indexable = $this->filter__blog_option_ep_indexable( 'yes', $site_id );
+		}
 
 		return $single ? $indexable : [ $indexable ];
 	}
