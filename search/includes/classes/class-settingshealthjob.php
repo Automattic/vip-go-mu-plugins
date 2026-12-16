@@ -465,7 +465,7 @@ class SettingsHealthJob {
 		if ( $last_processed_id ) {
 			$assoc_args['upper-limit-object-id'] = (int) $last_processed_id;
 		}
-		$cmd->index( $args, $assoc_args );
+		$cmd->sync( $args, $assoc_args );
 
 		update_option( self::LAST_PROCESSED_ID_OPTION, 'Indexing completed' );
 

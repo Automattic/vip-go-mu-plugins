@@ -568,8 +568,9 @@ class Search {
 		// default just in case it ends up in use so that the application doesn't error
 		add_filter( 'ep_facet_taxonomies_size', array( $this, 'filter__ep_facet_taxonomies_size' ) );
 
-		// Disable facet queries
+		// Disable facet queries (taxonomy facets, and the post type facets of ElasticPress 4.6.0+)
 		add_filter( 'ep_facet_include_taxonomies', '__return_empty_array' );
+		add_filter( 'ep_facetable_post_types', '__return_empty_array' );
 
 		// Enable track_total_hits for all queries for proper result sets if track_total_hits isn't already set
 		// Adjust the post query ES arguments (the whole payload)
@@ -669,6 +670,16 @@ class Search {
 
 		// Since we disable UI toggling, blog option should be dependent on index existing (since it defaults to 'yes' if not found)
 		add_filter( 'blog_option_ep_indexable', [ $this, 'filter__blog_option_ep_indexable' ], PHP_INT_MAX, 2 );
+		// Same for the site meta that ElasticPress 4.7.0+ reads instead of the blog option, and for the sites it loops over
+		add_filter( 'get_blog_metadata', [ $this, 'filter__get_blog_metadata_ep_indexable' ], PHP_INT_MAX, 4 );
+		add_filter( 'ep_indexable_sites_args', [ $this, 'filter__ep_indexable_sites_args' ], PHP_INT_MAX );
+
+		// ElasticPress admin screens and Custom Results keep requiring manage_options (manage_network in network mode)
+		// by default. Early priority, so sites can still change it.
+		add_filter( 'ep_capability', [ $this, 'filter__ep_capability' ], 0 );
+		add_filter( 'ep_network_capability', [ $this, 'filter__ep_network_capability' ], 0 );
+
+		$this->remove_ep_upgrade_routines();
 
 		add_filter( 'ep_enable_do_weighting', [ $this, 'filter__ep_enable_do_weighting' ], 9999, 3 );
 
@@ -742,7 +753,7 @@ class Search {
 	}
 
 	public function query_es( $type, $es_args = array(), $wp_query_args = array(), $index_name = null ) {
-		$indexable = \ElasticPress\Indexables::factory()->get( $type );
+		$indexable = self::get_active_indexable( $type );
 
 		if ( ! $indexable ) {
 			return new \WP_Error( 'indexable-not-found', 'Invalid query type specified. Must be a valid Indexable from ElasticPress' );
@@ -818,9 +829,16 @@ class Search {
 	/**
 	 * Filter ElasticPress index name if using VIP ES infrastructure
 	 */
-	public function filter__ep_index_name( $_index_name, $blog_id, $indexable ) {
+	/**
+	 * The start of every index name of an indexable, before the site ID and version.
+	 */
+	private function get_index_name_prefix( $indexable ): string {
 		// TODO: Use FILES_CLIENT_SITE_ID for now as VIP_GO_ENV_ID is not ready yet. Should replace once it is.
-		$index_name = sprintf( 'vip-%s-%s', FILES_CLIENT_SITE_ID, $indexable->slug );
+		return sprintf( 'vip-%s-%s', FILES_CLIENT_SITE_ID, $indexable->slug );
+	}
+
+	public function filter__ep_index_name( $_index_name, $blog_id, $indexable ) {
+		$index_name = $this->get_index_name_prefix( $indexable );
 
 		$current_version = $this->versioning->get_current_version_number( $indexable );
 
@@ -1287,6 +1305,12 @@ class Search {
 			return;
 		}
 
+		// Deleting an index that doesn't exist: ElasticPress treats the 404 as success, and since 4.5.0 every sync of a
+		// missing index deletes it before sending its mapping
+		if ( 'delete_index' === $type && 404 === (int) wp_remote_retrieve_response_code( $response ) ) {
+			return;
+		}
+
 		// The error code for  the failed response.
 		$response_failure_code = '';
 
@@ -1424,6 +1448,7 @@ class Search {
 
 	public function filter__ep_feature_active( $active, $feature_settings, $feature ) {
 		$disabled_features = array(
+			'did-you-mean',
 			'documents',
 		);
 
@@ -1432,6 +1457,19 @@ class Search {
 		}
 
 		return $active;
+	}
+
+	/**
+	 * Returns the ElasticPress indexable of $slug, or false when its feature is off. Since ElasticPress 4.5.0,
+	 * Indexables::get() also returns the indexables of inactive features (users, terms, comments).
+	 *
+	 * @param string $slug Indexable slug.
+	 * @return \ElasticPress\Indexable|false
+	 */
+	public static function get_active_indexable( string $slug ) {
+		$indexables = \ElasticPress\Indexables::factory();
+
+		return $indexables->is_active( $slug ) ? $indexables->get( $slug ) : false;
 	}
 
 	/**
@@ -2724,6 +2762,105 @@ class Search {
 		}
 
 		return false === $post_indexable->index_exists( $blog_id ) ? 'no' : 'yes';
+	}
+
+	/**
+	 * Answers the ep_indexable site meta, which ElasticPress\Utils\is_site_indexable() reads since ElasticPress 4.7.0,
+	 * the same way as the blog option: from whether the site's index exists.
+	 *
+	 * @param mixed  $value     Null, or the value another filter returned.
+	 * @param int    $site_id   The site ID.
+	 * @param string $meta_key  The meta key.
+	 * @param bool   $single    Whether one value is requested.
+	 * @return mixed
+	 */
+	public function filter__get_blog_metadata_ep_indexable( $value, $site_id, $meta_key, $single ) {
+		if ( 'ep_indexable' !== $meta_key ) {
+			return $value;
+		}
+
+		$indexable = $this->filter__blog_option_ep_indexable( 'yes', $site_id );
+
+		return $single ? $indexable : [ $indexable ];
+	}
+
+	/**
+	 * Limits the indexable sites that ElasticPress 4.7.0+ loops over on a network (ElasticPress\Utils\get_sites() with
+	 * $only_indexable) to the sites whose index exists. ElasticPress selects them in SQL, by the ep_indexable site
+	 * meta, which the get_blog_metadata filter can't answer.
+	 *
+	 * ElasticPress does this at the start of every sync, so one request lists this app's post indices instead of checking
+	 * each site. If that fails, each site is checked on its own.
+	 *
+	 * @param array $args WP_Site_Query arguments.
+	 * @return array
+	 */
+	public function filter__ep_indexable_sites_args( $args ) {
+		if ( ! isset( $args['meta_query'] ) ) {
+			return $args;
+		}
+
+		unset( $args['meta_query'] );
+
+		$site_ids = get_sites(
+			array_merge(
+				$args,
+				[
+					'fields' => 'ids',
+					'number' => 0,
+				]
+			)
+		);
+
+		$post_indexable = \ElasticPress\Indexables::factory()->get( 'post' );
+		$indices        = $post_indexable ? $this->versioning->get_all_accessible_indices( $this->get_index_name_prefix( $post_indexable ) . '-*' ) : null;
+
+		if ( is_array( $indices ) ) {
+			$indices            = array_flip( $indices );
+			$indexable_site_ids = array_filter( $site_ids, fn( $site_id ) => isset( $indices[ $post_indexable->get_index_name( $site_id ) ] ) );
+		} else {
+			$indexable_site_ids = array_filter( $site_ids, fn( $site_id ) => 'yes' === $this->filter__blog_option_ep_indexable( 'yes', $site_id ) );
+		}
+
+		// An empty site__in doesn't limit the query
+		$args['site__in'] = $indexable_site_ids ?: [ 0 ];
+
+		return $args;
+	}
+
+	/**
+	 * Keeps the capability ElasticPress has always required on VIP. ElasticPress 4.5.0 defaults to its own
+	 * manage_elasticpress capability, which only its activation hook and upgrade routine give to administrators.
+	 */
+	public function filter__ep_capability(): string {
+		return 'manage_options';
+	}
+
+	/**
+	 * Network admin counterpart of filter__ep_capability().
+	 */
+	public function filter__ep_network_capability(): string {
+		return 'manage_network';
+	}
+
+	/**
+	 * Stops ElasticPress upgrade routines from running on init, on each site's first request after a deploy.
+	 * VIP doesn't need them:
+	 * - 4.4.0 deletes the ep_prefix option, which VIP doesn't use.
+	 * - 4.5.0 gives administrators manage_elasticpress, which VIP doesn't require (see filter__ep_capability()).
+	 * - 4.7.0 copies every site's ep_indexable blog option to site meta, but on VIP that value comes from whether
+	 *   the index exists (see filter__get_blog_metadata_ep_indexable()). It also deletes transients VIP never set.
+	 */
+	public function remove_ep_upgrade_routines(): void {
+		if ( ! class_exists( '\ElasticPress\Upgrades' ) ) {
+			return;
+		}
+
+		$upgrades = \ElasticPress\Upgrades::factory();
+
+		foreach ( [ 'upgrade_4_4_0', 'upgrade_4_5_0', 'upgrade_4_7_0' ] as $routine ) {
+			remove_action( 'init', [ $upgrades, $routine ] );
+		}
 	}
 
 	public function setup_collector(): void {

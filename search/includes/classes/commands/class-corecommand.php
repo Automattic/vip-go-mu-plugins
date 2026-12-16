@@ -71,7 +71,7 @@ class CoreCommand {
 	}
 
 	private function parse_indexable( $slug ) {
-		$indexable = \ElasticPress\Indexables::factory()->get( $slug );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $slug );
 		if ( ! $indexable ) {
 			WP_CLI::error( sprintf( 'Indexable %s not found - is the feature active?', $slug ) );
 		}
@@ -366,7 +366,7 @@ class CoreCommand {
 				]
 			);
 
-			array_unshift( $args, 'elasticpress', 'index' );
+			array_unshift( $args, 'elasticpress', 'sync' );
 			WP_CLI::run_command( $args, $assoc_args );
 
 			if ( $using_versions ) {
@@ -424,7 +424,7 @@ class CoreCommand {
 
 		$index_name = $indexable->get_index_name();
 
-		$settings = Elasticsearch::factory()->get_index_settings( $index_name );
+		$settings = Elasticsearch::factory()->get_index_settings( $index_name, true );
 
 		if ( is_wp_error( $settings ) ) {
 			WP_CLI::error( sprintf( 'Error getting index settings: %s', $settings->get_error_message() ) );
@@ -628,7 +628,7 @@ class CoreCommand {
 	 * @param array $assoc_args Associative CLI args.
 	 */
 	public function stop_indexing( $args, $assoc_args ) {
-		$this->ep_command->stop_indexing( $args, $assoc_args );
+		$this->ep_command->stop_sync( $args, $assoc_args );
 	}
 
 	/**
@@ -668,8 +668,8 @@ class CoreCommand {
 	 * @subcommand clear-index
 	 * @alias delete-transient
 	 */
-	public function clear_index( $args, $assoc_args ) {
-		$this->ep_command->clear_index( $args, $assoc_args );
+	public function clear_index( $args, $assoc_args ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed
+		$this->ep_command->clear_sync();
 	}
 
 	/**
@@ -690,7 +690,7 @@ class CoreCommand {
 	 * @param array $assoc_args Associative CLI args.
 	 */
 	public function get_indexing_status( $args, $assoc_args ) {
-		$this->ep_command->get_indexing_status( $args, $assoc_args );
+		$this->ep_command->get_ongoing_sync_status( $args, $assoc_args );
 	}
 
 	/**
@@ -709,7 +709,7 @@ class CoreCommand {
 	 * @param array $assoc_args Associative CLI args.
 	 */
 	public function get_last_index( $args, $assoc_args ) {
-		$this->ep_command->get_last_cli_index( $args, $assoc_args );
+		$this->ep_command->get_last_cli_sync( $args, $assoc_args );
 	}
 
 	/**

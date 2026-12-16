@@ -37,7 +37,7 @@ class DocumentCommand extends \WPCOM_VIP_CLI_Command {
 
 		\Automattic\VIP\Search\Search::instance();
 
-		$indexable = \ElasticPress\Indexables::factory()->get( $type );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $type );
 
 		if ( ! $indexable ) {
 			return WP_CLI::error( sprintf( 'Indexable %s not found. Is the feature active?', $type ) );

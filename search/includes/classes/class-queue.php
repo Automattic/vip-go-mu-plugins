@@ -302,7 +302,7 @@ class Queue {
 		$index_version = isset( $options['index_version'] ) ? $options['index_version'] : null;
 
 		if ( ! is_int( $index_version ) ) {
-			$indexable = Indexables::factory()->get( $indexable_slug );
+			$indexable = Search::get_active_indexable( $indexable_slug );
 
 			if ( ! $indexable ) {
 				return new WP_Error( 'invalid-indexable', sprintf( 'Indexable not found for type %s', $indexable_slug ) );
@@ -328,7 +328,7 @@ class Queue {
 	 * @return int|WP_Error ID of the queued object, 0 or WP_Error on failure
 	 */
 	public function queue_object( $object_id, $indexable_slug = 'post', $options = array() ) {
-		$indexable = Indexables::factory()->get( $indexable_slug );
+		$indexable = Search::get_active_indexable( $indexable_slug );
 		if ( ! $indexable ) {
 			return new WP_Error( 'invalid-indexable', sprintf( 'Indexable not found for type %s', $indexable_slug ) );
 		}
@@ -414,7 +414,7 @@ class Queue {
 			return;
 		}
 
-		$indexable = Indexables::factory()->get( $indexable_slug );
+		$indexable = Search::get_active_indexable( $indexable_slug );
 
 		if ( ! $indexable || ! $indexable->index_exists() ) {
 			return;
@@ -1056,7 +1056,6 @@ class Queue {
 	}
 
 	private function index_jobs( array $jobs, ?string $worker = null ): void {
-		$indexables = Indexables::factory();
 		$versioning = \Automattic\VIP\Search\Search::instance()->versioning;
 
 		// Organize by version and type, so we can process each unique batch in bulk
@@ -1065,7 +1064,7 @@ class Queue {
 		// Batch process each type using the indexable
 		foreach ( $jobs_by_version_and_type as $index_version => $jobs_by_type ) {
 			foreach ( $jobs_by_type as $type => $jobs ) {
-				$indexable = $indexables->get( $type );
+				$indexable = Search::get_active_indexable( $type );
 
 				// If the Indexable (e.g. its feature was turned off) or the index version no longer exists, there's nothing to index into
 				$ids = $indexable && array_key_exists( intval( $index_version ), $versioning->get_versions( $indexable ) ) ? wp_list_pluck( $jobs, 'object_id' ) : [];

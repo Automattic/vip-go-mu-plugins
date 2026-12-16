@@ -217,7 +217,7 @@ class Health {
 	 * @return array Array containing entity (post/user), type (N/A), error, ES count, DB count, difference
 	 */
 	public static function validate_index_users_count( $options = array() ) {
-		$users = Indexables::factory()->get( 'user' );
+		$users = Search::get_active_indexable( 'user' );
 
 		// Indexables::factory()->get() returns boolean|array
 		// False is returned in case of error
@@ -331,7 +331,7 @@ class Health {
 	 */
 	public static function validate_index_terms_count( $options = array() ) {
 		// Get indexable object
-		$terms = Indexables::factory()->get( 'term' );
+		$terms = Search::get_active_indexable( 'term' );
 
 		// Indexables::factory()->get() returns boolean|array
 		// False is returned in case of error
@@ -375,7 +375,7 @@ class Health {
 	 */
 	public static function validate_index_comments_count( $options = array() ) {
 		// Get indexable object
-		$comments = Indexables::factory()->get( 'comment' );
+		$comments = Search::get_active_indexable( 'comment' );
 
 		$results = [];
 
@@ -1116,8 +1116,9 @@ class Health {
 		$diff = [];
 
 		if ( $indexable->index_exists() ) {
+			// ElasticPress caches index settings for a day since 4.7.0. Health compares the live ones.
 			$index_name = $indexable->get_index_name();
-			$settings   = $this->elasticsearch->get_index_settings( $index_name );
+			$settings   = $this->elasticsearch->get_index_settings( $index_name, true );
 
 			// ElasticPress returns an HTTP error's body (or null), not a WP_Error. Without the index's settings, every monitored
 			// key would read as a diff, and trigger an alert, a settings update and a shard rebuild. Transport and HTTP errors

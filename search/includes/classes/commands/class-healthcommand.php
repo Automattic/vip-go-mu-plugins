@@ -194,7 +194,7 @@ class HealthCommand extends \WPCOM_VIP_CLI_Command {
 	 * @param array $assoc_args CLI arguments
 	 */
 	private function validate_indexable_count( $indexable_slug, $assoc_args ) {
-		$indexable = \ElasticPress\Indexables::factory()->get( $indexable_slug );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $indexable_slug );
 		if ( ! $indexable ) {
 			WP_CLI::line( "Cannot find indexable '$indexable_slug', probably the feature is not enabled\n" );
 			return;
@@ -263,7 +263,7 @@ class HealthCommand extends \WPCOM_VIP_CLI_Command {
 			$versions[] = $version;
 		} else {
 			// Defaults to all versions
-			$indexable = \ElasticPress\Indexables::factory()->get( $indexable_slug );
+			$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $indexable_slug );
 
 			if ( ! $indexable ) {
 				WP_CLI::line( "Cannot find indexable '$indexable_slug', probably the feature is not enabled" );

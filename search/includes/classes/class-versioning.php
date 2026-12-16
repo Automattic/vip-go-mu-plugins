@@ -1068,8 +1068,14 @@ class Versioning {
 		}
 	}
 
-	public function get_all_accessible_indices() {
-		return $this->get_cat_index_names( '_cat/indices' );
+	/**
+	 * Lists the names of the indices the cluster lets this site see.
+	 *
+	 * @param string $pattern Optional index pattern, e.g. `vip-123-post-*`, to list only matching indices.
+	 * @return array|\WP_Error Index names, or a WP_Error when the request fails or the response isn't a list of indices.
+	 */
+	public function get_all_accessible_indices( string $pattern = '' ) {
+		return $this->get_cat_index_names( '_cat/indices' . ( $pattern ? '/' . $pattern : '' ) );
 	}
 
 	/**
@@ -1077,6 +1083,7 @@ class Versioning {
 	 * @return string[]|WP_Error The `index` column of each row, or WP_Error if the request failed or the response isn't a list of rows
 	 */
 	private function get_cat_index_names( string $cat_path ) {
+		// One query argument only: ElasticPress escapes the URL with esc_url(), which breaks a second `&` argument
 		$response = $this->elastic_search_instance->remote_request( $cat_path . '?format=json' );
 
 		if ( is_wp_error( $response ) ) {
@@ -1085,7 +1092,7 @@ class Versioning {
 
 		$response_code = (int) wp_remote_retrieve_response_code( $response );
 
-		if ( $response_code >= 400 ) {
+		if ( 200 !== $response_code ) {
 			return new \WP_Error(
 				'failed-to-fetch-indices',
 				sprintf( 'Request failed to fetch indices with status %s', $response_code )

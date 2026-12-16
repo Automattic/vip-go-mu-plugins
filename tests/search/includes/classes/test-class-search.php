@@ -332,6 +332,9 @@ class Search_Test extends WP_UnitTestCase {
 		// Indexing of filtered content is disabled by default
 		$this->assertFalse( apply_filters( 'ep_allow_post_content_filtered_index', true ), 'Indexing of filtered content should be disabled' );
 		$this->assertEquals( 5, apply_filters( 'ep_facet_taxonomies_size', 10000, 'category' ), 'Wrong facet taxonomies size' );
+		// ElasticPress screens keep requiring the capabilities administrators already have
+		$this->assertEquals( 'manage_options', apply_filters( 'ep_capability', 'manage_elasticpress' ), 'Wrong ElasticPress capability' );
+		$this->assertEquals( 'manage_network', apply_filters( 'ep_network_capability', 'manage_network_elasticpress' ), 'Wrong ElasticPress network capability' );
 	}
 
 	public function test__vip_search_filter_filter__ep_post_mapping__large_site() {
@@ -379,6 +382,7 @@ class Search_Test extends WP_UnitTestCase {
 
 	public function vip_search_enforces_disabled_features_data() {
 		return array(
+			array( 'did-you-mean' ),
 			array( 'documents' ),
 		);
 	}
@@ -391,9 +395,10 @@ class Search_Test extends WP_UnitTestCase {
 	public function test__vip_search_enforces_disabled_features( $slug ) {
 		$this->init_es();
 
-		// The bundled ElasticPress doesn't ship these features, so register stand-ins with the same slugs
-		$disabled_feature = $this->register_stub_feature( $slug );
-		$allowed_feature  = $this->register_stub_feature( 'vip-test-allowed-feature' );
+		// Register stand-ins with the same slugs, whether or not the bundled ElasticPress ships the feature
+		$registered_feature = Features::factory()->registered_features[ $slug ] ?? null;
+		$disabled_feature   = $this->register_stub_feature( $slug );
+		$allowed_feature    = $this->register_stub_feature( 'vip-test-allowed-feature' );
 
 		try {
 			// Activate the features
@@ -407,6 +412,10 @@ class Search_Test extends WP_UnitTestCase {
 			$this->assertTrue( $allowed_feature->is_active() );
 		} finally {
 			unset( Features::factory()->registered_features[ $slug ], Features::factory()->registered_features['vip-test-allowed-feature'] );
+
+			if ( $registered_feature ) {
+				Features::factory()->registered_features[ $slug ] = $registered_feature;
+			}
 		}
 	}
 

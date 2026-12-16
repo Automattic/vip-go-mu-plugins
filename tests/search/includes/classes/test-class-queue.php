@@ -701,7 +701,7 @@ class Queue_Test extends WP_UnitTestCase {
 	}
 
 	public function test_process_jobs_deletes_jobs_of_a_missing_indexable(): void {
-		$this->assertFalse( Indexables::factory()->get( 'term' ), 'Precondition: the term Indexable is not registered.' );
+		$this->assertFalse( Indexables::factory()->is_active( 'term' ), 'Precondition: the Terms feature is off.' );
 
 		$this->insert_raw_jobs( array(
 			array(

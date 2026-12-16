@@ -33,7 +33,7 @@ class VersionCommand extends \WPCOM_VIP_CLI_Command {
 	public function add( $args, $assoc_args ) {
 		$type = $args[0];
 
-		$indexable = \ElasticPress\Indexables::factory()->get( $type );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $type );
 
 		if ( ! $indexable ) {
 			return WP_CLI::error( sprintf( 'Indexable %s not found. Is the feature active?', $type ) );
@@ -100,7 +100,7 @@ class VersionCommand extends \WPCOM_VIP_CLI_Command {
 
 		$search = \Automattic\VIP\Search\Search::instance();
 
-		$indexable = \ElasticPress\Indexables::factory()->get( $type );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $type );
 
 		if ( ! $indexable ) {
 			return WP_CLI::error( sprintf( 'Indexable %s not found. Is the feature active?', $type ) );
@@ -177,7 +177,7 @@ class VersionCommand extends \WPCOM_VIP_CLI_Command {
 		$search = \Automattic\VIP\Search\Search::instance();
 		$health = new \Automattic\VIP\Search\Health( $search );
 
-		$indexable = \ElasticPress\Indexables::factory()->get( $type );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $type );
 
 		if ( ! $indexable ) {
 			return WP_CLI::error( sprintf( 'Indexable %s not found. Is the feature active?', $type ) );
@@ -261,7 +261,7 @@ class VersionCommand extends \WPCOM_VIP_CLI_Command {
 		}
 
 
-		$indexable = \ElasticPress\Indexables::factory()->get( $type );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $type );
 
 		if ( ! $indexable ) {
 			return WP_CLI::error( sprintf( 'Indexable %s not found. Is the feature active?', $type ) );
@@ -360,7 +360,7 @@ class VersionCommand extends \WPCOM_VIP_CLI_Command {
 			$assoc_args['yes'] = true;
 		}
 
-		$indexable = \ElasticPress\Indexables::factory()->get( $type );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $type );
 
 		if ( ! $indexable ) {
 			return WP_CLI::error( sprintf( 'Indexable %s not found. Is the feature active?', $type ) );
@@ -443,7 +443,7 @@ class VersionCommand extends \WPCOM_VIP_CLI_Command {
 
 		$search = \Automattic\VIP\Search\Search::instance();
 
-		$indexable = \ElasticPress\Indexables::factory()->get( $type );
+		$indexable = \Automattic\VIP\Search\Search::get_active_indexable( $type );
 
 		if ( ! $indexable ) {
 			return WP_CLI::error( sprintf( 'Indexable %s not found. Is the feature active?', $type ) );
