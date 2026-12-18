@@ -32,8 +32,8 @@ function vip_default_jetpack_version() {
 		// WordPress 6.9 and newer, before 7.0.
 		return '16.1';
 	} elseif ( version_compare( $wp_version, '7.1', '<' ) ) {
-		// WordPress 7.0.x
-		return '16.5';
+		// WordPress 7.0.x. Not 16.5: the jetpack-16.5 folder holds 16.5.1, which requires WordPress 7.1.
+		return '16.4';
 	} else {
 		// WordPress 7.1 and newer.
 		return '16.5';

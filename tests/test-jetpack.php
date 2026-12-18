@@ -17,7 +17,7 @@ class VIP_Go__Core__Default_VIP_Jetpack_Version extends WP_UnitTestCase {
 			'6.7' => '15.4',
 			'6.8' => '15.7',
 			'6.9' => '16.1',
-			'7.0' => '16.5',
+			'7.0' => '16.4',
 			'7.1' => $latest,
 		];
 
