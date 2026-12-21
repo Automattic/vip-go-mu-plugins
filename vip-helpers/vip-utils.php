@@ -560,38 +560,27 @@ function _vip_redirect_keeps_target_origin( $location, $target ) {
 }
 
 /**
- * Return a URL that is safe to write to a log.
+ * Return a URL with its credentials and query values hidden, for writing to a log.
  *
- * Replaces the user:password part and the values of args whose names contain one of
- * $sensitive_names with a placeholder. A value is hidden up to the next & or #, so a
- * literal ; inside it can't leak the rest. Everything else is left exactly as it was.
+ * Replaces the user:password part and every arg value with a placeholder, and keeps the
+ * arg names. A value is hidden up to the next & or #, so a literal ; inside it can't leak
+ * the rest. The path is logged as it is, so a secret embedded in the path is not hidden.
+ * Encoded separators (%3F, %3D) aren't treated as separators, so a malformed URL that
+ * encodes them is logged as it is.
  *
  * @internal
  * @param string $url URL to sanitize.
  * @return string
  */
 function _wpcom_vip_url_for_log( $url ): string {
-	$sensitive_names = [
-		'secret',
-		'token',
-		'key',
-		'pass',
-		'pwd',
-		'auth',
-		'sig',
-		'credential',
-		'session',
-	];
-
-	$names_pattern = implode( '|', array_map( 'preg_quote', $sensitive_names ) );
-
 	$url = preg_replace( '#^((?:[a-z][a-z0-9+.\-]*:)?//)[^/?\#]*@#i', '$1[redacted]@', (string) $url );
+	if ( null === $url ) {
+		return '[redacted url]';
+	}
 
-	return preg_replace(
-		'/([?&;#][^=&;#]*(?:' . $names_pattern . ')[^=&;#]*)=[^&#]*/i',
-		'$1=[redacted]',
-		$url
-	);
+	$url = preg_replace( '/([?&;#][^=&;#?]*)=[^&#]*/', '$1=[redacted]', $url );
+
+	return $url ?? '[redacted url]';
 }
 
 /**
