@@ -603,6 +603,17 @@ class Versioning {
 			return new WP_Error( 'invalid-index-version', sprintf( 'The index version %d was not found', $version_number ) );
 		}
 
+		$previous_version_number = $this->get_active_version_number( $indexable );
+
+		// Move the network alias first: if that fails, the previous version stays active and activation can be retried
+		if ( is_int( $previous_version_number ) && $previous_version_number !== $version_number ) {
+			$moved = $this->move_network_alias( $indexable, $previous_version_number, $version_number );
+
+			if ( is_wp_error( $moved ) ) {
+				return $moved;
+			}
+		}
+
 		// Mark all others as inactive, activate the new one
 		foreach ( $versions as &$version ) {
 			if ( $version_number === $version['number'] ) {
@@ -618,6 +629,73 @@ class Versioning {
 		}
 
 		return true;
+	}
+
+	/**
+	 * In network mode, if the network alias includes this site's active index, swap it for the index of the version being
+	 * activated. Otherwise the site drops out of network-wide searches once the old index is deleted.
+	 *
+	 * @param \ElasticPress\Indexable $indexable The Indexable whose active version is changing
+	 * @param int $from_version The active version
+	 * @param int $to_version The version being activated
+	 * @return bool|WP_Error True on success or when there's nothing to swap
+	 */
+	private function move_network_alias( Indexable $indexable, int $from_version, int $to_version ) {
+		if ( $indexable->global || ! Search::is_network_mode() ) {
+			return true;
+		}
+
+		// Name both versions' indices. Like delete_versioned_index(), this clears any version override afterwards
+		$this->set_current_version_number( $indexable, $from_version );
+		$from_index = $indexable->get_index_name();
+		$this->set_current_version_number( $indexable, $to_version );
+		$to_index = $indexable->get_index_name();
+		$this->reset_current_version_number( $indexable );
+
+		// Not <index>/_alias/<alias>: it answers 404 when the index isn't in the alias, which VIP logs as a failed request
+		$alias   = $indexable->get_network_alias();
+		$aliased = $this->get_cat_index_names( '_cat/aliases/' . $alias );
+
+		if ( ! is_wp_error( $aliased ) ) {
+			// The alias doesn't include the previous index (or doesn't exist), so there's nothing to keep in step
+			if ( ! in_array( $from_index, $aliased, true ) ) {
+				return true;
+			}
+
+			$response = $this->elastic_search_instance->remote_request(
+				'_aliases',
+				[
+					'method' => 'POST',
+					'body'   => wp_json_encode(
+						[
+							'actions' => [
+								[
+									'remove' => [
+										'index' => $from_index,
+										'alias' => $alias,
+									],
+								],
+								[
+									'add' => [
+										'index' => $to_index,
+										'alias' => $alias,
+									],
+								],
+							],
+						]
+					),
+				]
+			);
+
+			if ( 200 === (int) wp_remote_retrieve_response_code( $response ) ) {
+				return true;
+			}
+		}
+
+		return new WP_Error(
+			'failed-moving-network-alias',
+			sprintf( 'Index version %d was not activated: the network alias %s could not be moved from %s to %s', $to_version, $alias, $from_index, $to_index )
+		);
 	}
 
 	/**
@@ -991,7 +1069,15 @@ class Versioning {
 	}
 
 	public function get_all_accessible_indices() {
-		$response = $this->elastic_search_instance->remote_request( '_cat/indices?format=json' );
+		return $this->get_cat_index_names( '_cat/indices' );
+	}
+
+	/**
+	 * @param string $cat_path A _cat API path that lists indices, such as `_cat/indices` or `_cat/aliases/<alias>`
+	 * @return string[]|WP_Error The `index` column of each row, or WP_Error if the request failed or the response isn't a list of rows
+	 */
+	private function get_cat_index_names( string $cat_path ) {
+		$response = $this->elastic_search_instance->remote_request( $cat_path . '?format=json' );
 
 		if ( is_wp_error( $response ) ) {
 			return $response;
@@ -1006,18 +1092,25 @@ class Versioning {
 			);
 		}
 
-		$response_body_json = wp_remote_retrieve_body( $response );
-		$response_body      = json_decode( $response_body_json, true );
-		$found_indices      = [];
+		// Decode JSON objects as objects, so `{}` can't pass for an empty list
+		$response_body = json_decode( wp_remote_retrieve_body( $response ) );
+		$is_valid      = is_array( $response_body );
+		$found_indices = [];
 
-		if ( ! is_array( $response_body ) ) {
-			return $found_indices;
+		// Every row must name an index. A garbled list isn't an empty one: callers act on which indices are missing
+		foreach ( $is_valid ? $response_body : [] as $row ) {
+			$index    = $row->index ?? null;
+			$is_valid = is_string( $index ) && '' !== $index;
+
+			if ( ! $is_valid ) {
+				break;
+			}
+
+			$found_indices[] = $index;
 		}
 
-		foreach ( $response_body as $index_obj ) {
-			if ( is_array( $index_obj ) && isset( $index_obj['index'] ) ) {
-				$found_indices[] = $index_obj['index'];
-			}
+		if ( ! $is_valid ) {
+			return new \WP_Error( 'failed-to-fetch-indices', 'Request to fetch indices returned an unexpected response' );
 		}
 
 		return $found_indices;

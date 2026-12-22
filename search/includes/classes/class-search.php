@@ -524,6 +524,11 @@ class Search {
 		add_action( 'init', [ $this, 'action__init' ] );
 
 		add_filter( 'ep_index_name', [ $this, 'filter__ep_index_name' ], PHP_INT_MAX, 3 ); // We want to enforce the naming, so run this really late.
+
+		// Read each hit's site ID past the version suffix of its index name
+		add_filter( 'ep_retrieve_the_post', [ $this, 'filter__ep_retrieve_the_document' ], 10, 2 );
+		add_filter( 'ep_retrieve_the_term', [ $this, 'filter__ep_retrieve_the_document' ], 10, 2 );
+		add_filter( 'ep_retrieve_the_comment', [ $this, 'filter__ep_retrieve_the_document' ], 10, 2 );
 		add_filter( 'ep_global_alias', [ $this, 'filter__ep_global_alias' ], PHP_INT_MAX, 2 );
 
 		// Override default per page value set in elasticpress/includes/classes/Indexable.php
@@ -817,18 +822,45 @@ class Search {
 		// TODO: Use FILES_CLIENT_SITE_ID for now as VIP_GO_ENV_ID is not ready yet. Should replace once it is.
 		$index_name = sprintf( 'vip-%s-%s', FILES_CLIENT_SITE_ID, $indexable->slug );
 
+		$current_version = $this->versioning->get_current_version_number( $indexable );
+
 		// $blog_id won't be present on global indexes (such as users)
 		if ( $blog_id ) {
 			$index_name .= sprintf( '-%s', $blog_id );
-		}
 
-		$current_version = $this->versioning->get_current_version_number( $indexable );
+			// Versions are per site: another site's index is named with that site's active version, not this site's
+			if ( is_multisite() && get_current_blog_id() !== (int) $blog_id ) {
+				switch_to_blog( (int) $blog_id );
+				$current_version = $this->versioning->get_active_version_number( $indexable );
+				restore_current_blog();
+			}
+		}
 
 		if ( is_int( $current_version ) && $current_version > 1 ) {
 			$index_name .= sprintf( '-v%d', $current_version );
 		}
 
 		return $index_name;
+	}
+
+	/**
+	 * ElasticPress reads a hit's site ID from the end of its index name, which a version suffix (`-v2`) hides. The hit
+	 * would then count as the current site's, so a cross-site query would show another site's post with this site's links.
+	 *
+	 * @param array $document The document built from the hit
+	 * @param array $hit The Elasticsearch hit
+	 * @return array
+	 */
+	public function filter__ep_retrieve_the_document( $document, $hit ) {
+		if ( empty( $document['site_id'] ) ) {
+			$index_info = Versioning::parse_index_name( $hit['_index'] );
+
+			if ( ! is_wp_error( $index_info ) && isset( $index_info['blog_id'] ) ) {
+				$document['site_id'] = $index_info['blog_id'];
+			}
+		}
+
+		return $document;
 	}
 
 	/**

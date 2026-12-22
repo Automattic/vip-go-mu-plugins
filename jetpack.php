@@ -4,7 +4,7 @@
  * Plugin URI: https://jetpack.com
  * Description: Security, performance, and marketing tools made by WordPress experts. Jetpack keeps your site protected so you can focus on more important things.
  * Author: Automattic
- * Version: 16.5
+ * Version: 16.5.2
  * Author URI: https://jetpack.com
  * License: GPL2+
  * Text Domain: jetpack
@@ -19,10 +19,7 @@
 function vip_default_jetpack_version() {
 	global $wp_version;
 
-	if ( version_compare( $wp_version, '6.6', '<' ) ) {
-		// WordPress 6.5.x
-		return '14.0';
-	} elseif ( version_compare( $wp_version, '6.7', '<' ) ) {
+	if ( version_compare( $wp_version, '6.7', '<' ) ) {
 		// WordPress 6.6.x
 		return '14.5';
 	} elseif ( version_compare( $wp_version, '6.8', '<' ) ) {
