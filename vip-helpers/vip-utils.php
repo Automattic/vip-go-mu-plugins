@@ -560,6 +560,30 @@ function _vip_redirect_keeps_target_origin( $location, $target ) {
 }
 
 /**
+ * Return a URL with its credentials and query values hidden, for writing to a log.
+ *
+ * Replaces the user:password part and every arg value with a placeholder, and keeps the
+ * arg names. A value is hidden up to the next & or #, so a literal ; inside it can't leak
+ * the rest. The path is logged as it is, so a secret embedded in the path is not hidden.
+ * Encoded separators (%3F, %3D) aren't treated as separators, so a malformed URL that
+ * encodes them is logged as it is.
+ *
+ * @internal
+ * @param string $url URL to sanitize.
+ * @return string
+ */
+function _wpcom_vip_url_for_log( $url ): string {
+	$url = preg_replace( '#^((?:[a-z][a-z0-9+.\-]*:)?//)[^/?\#]*@#i', '$1[redacted]@', (string) $url );
+	if ( null === $url ) {
+		return '[redacted url]';
+	}
+
+	$url = preg_replace( '/([?&;#][^=&;#?]*)=[^&#]*/', '$1=[redacted]', $url );
+
+	return $url ?? '[redacted url]';
+}
+
+/**
  * Internal helper function to log request failure.
  *
  * @param string $url
@@ -575,7 +599,7 @@ function _wpcom_log_failed_request( $url, $response ): void {
 		$message = sprintf(
 			'wpcom_vip_file_get_contents: Blog ID %d: Failure for %s and the result was: %s',
 			$blog_id,
-			$url,
+			_wpcom_vip_url_for_log( $url ),
 			is_wp_error( $response ) ? $response->get_error_message() : $response['response']['code'] . ' ' . $response['response']['message']
 		);
 
@@ -905,7 +929,8 @@ function vip_safe_wp_remote_request( $url, $fallback_value = '', $threshold = 3,
 	if ( false !== $option && time() - $option['time'] < $retry ) {
 		if ( $option['hits'] >= $threshold ) {
 			if ( ! defined( 'WPCOM_VIP_DISABLE_REMOTE_REQUEST_ERROR_REPORTING' ) || ! WPCOM_VIP_DISABLE_REMOTE_REQUEST_ERROR_REPORTING ) {
-				trigger_error( esc_html( "vip_safe_wp_remote_request: Blog ID {$blog_id}: Requesting $url with method {$parsed_args[ 'method' ]} has been throttled after {$option['hits']} attempts. Not reattempting until after $retry seconds" ), E_USER_WARNING );
+				$log_url = _wpcom_vip_url_for_log( $url );
+				trigger_error( esc_html( "vip_safe_wp_remote_request: Blog ID {$blog_id}: Requesting $log_url with method {$parsed_args[ 'method' ]} has been throttled after {$option['hits']} attempts. Not reattempting until after $retry seconds" ), E_USER_WARNING );
 			}
 
 			return ( $fallback_value ) ? $fallback_value : new WP_Error( 'remote_request_disabled', 'Remote requests disabled: ' . maybe_serialize( $option ) );
@@ -945,7 +970,8 @@ function vip_safe_wp_remote_request( $url, $fallback_value = '', $threshold = 3,
 
 	if ( is_wp_error( $response ) ) {
 		if ( ! defined( 'WPCOM_VIP_DISABLE_REMOTE_REQUEST_ERROR_REPORTING' ) || ! WPCOM_VIP_DISABLE_REMOTE_REQUEST_ERROR_REPORTING ) {
-			trigger_error( esc_html( "vip_safe_wp_remote_request: Blog ID {$blog_id}: Requesting $url with method {$parsed_args[ 'method' ]} and a timeout of $timeout failed. Result: " . maybe_serialize( $response ) ), E_USER_WARNING );
+			$log_url = _wpcom_vip_url_for_log( $url );
+			trigger_error( esc_html( "vip_safe_wp_remote_request: Blog ID {$blog_id}: Requesting $log_url with method {$parsed_args[ 'method' ]} and a timeout of $timeout failed. Result: " . maybe_serialize( $response ) ), E_USER_WARNING );
 		}
 		do_action( 'wpcom_vip_remote_request_error', $url, $response );
 
