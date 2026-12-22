@@ -236,6 +236,7 @@ class RealTimeCollaborationIntegration extends Integration {
 			define( 'VIP_RTC_WS_URL', $env_config['web_socket_url'] );
 		}
 
+		// Sites with their own copy of the plugin's example adapter read the URL.
 		// The other constants are only for the Node.js server.
 		if ( $this->uses_wordpress_runtime() ) {
 			return;
