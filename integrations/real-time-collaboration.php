@@ -31,7 +31,7 @@ class RealTimeCollaborationIntegration extends Integration {
 	 * Version of the real-time-collaboration plugin to load when WordPress runs the WebSocket server.
 	 * This plugin bundles its own Gutenberg.
 	 */
-	const WP_RTC_PLUGIN_VERSION = '0.2';
+	const WP_RTC_PLUGIN_VERSION = '0.3';
 
 	/**
 	 * Record wp-admin page views in Tracks for this integration.
