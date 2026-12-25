@@ -28,6 +28,12 @@ class RealTimeCollaborationIntegration extends Integration {
 	const VIP_RTC_GUTENBERG_VERSION = '0.2-20261130';
 
 	/**
+	 * Version of the real-time-collaboration plugin to load when WordPress runs the WebSocket server.
+	 * This plugin bundles its own Gutenberg.
+	 */
+	const WP_RTC_PLUGIN_VERSION = '0.3';
+
+	/**
 	 * Record wp-admin page views in Tracks for this integration.
 	 *
 	 * @var bool
@@ -36,7 +42,15 @@ class RealTimeCollaborationIntegration extends Integration {
 
 	public function is_loaded(): bool {
 		// Check for the existence of the plugin version constant defined in the main plugin file.
-		return defined( 'VIP_REAL_TIME_COLLABORATION__LOADED' );
+		return defined( 'VIP_REAL_TIME_COLLABORATION__LOADED' ) || ( $this->uses_wordpress_runtime() && defined( 'WP_RTC_VERSION' ) );
+	}
+
+	/**
+	 * Check if WordPress runs the WebSocket server, instead of Node.js.
+	 */
+	private function uses_wordpress_runtime(): bool {
+		// phpcs:ignore WordPress.WP.CapitalPDangit.MisspelledInText -- The configuration value is lowercase.
+		return 'wordpress' === ( $this->get_env_config()['web_socket_runtime'] ?? null );
 	}
 
 	/**
@@ -112,6 +126,56 @@ class RealTimeCollaborationIntegration extends Integration {
 	}
 
 	/**
+	 * Loads the real-time-collaboration plugin and its VIP adapter.
+	 */
+	private function load_wordpress_runtime(): void {
+		$load_path    = WPVIP_MU_PLUGIN_DIR . '/vip-integrations/real-time-collaboration-' . self::WP_RTC_PLUGIN_VERSION . '/real-time-collaboration.php';
+		$adapter_path = __DIR__ . '/wp-rtc-adapter.php';
+
+		// Deploys are non-atomic, so this file can arrive before the files it loads.
+		if ( ! file_exists( $load_path ) || ! file_exists( $adapter_path ) ) {
+			$this->is_active = false;
+			return;
+		}
+
+		if ( $this->is_gutenberg_plugin_active() ) {
+			$this->skip_wordpress_runtime( __( 'Real-time collaboration did not load because the Gutenberg plugin is active.', 'vip' ) );
+			return;
+		}
+
+		$required_wp_version = get_file_data( $load_path, [ 'wp' => 'Requires at least' ] )['wp'];
+		if ( ! is_wp_version_compatible( $required_wp_version ) ) {
+			/* translators: %s: Required WordPress version. */
+			$this->skip_wordpress_runtime( sprintf( __( 'Real-time collaboration did not load because it requires WordPress %s or later.', 'vip' ), $required_wp_version ) );
+			return;
+		}
+
+		require_once $adapter_path;
+		register_wp_rtc_adapter();
+		require_once $load_path;
+	}
+
+	/**
+	 * Deactivates the integration and tells administrators and the daemon log why.
+	 *
+	 * @param string $reason Why the plugin did not load.
+	 */
+	private function skip_wordpress_runtime( string $reason ): void {
+		$this->is_active = false;
+
+		add_action( 'admin_notices', function () use ( $reason ) {
+			if ( current_user_can( 'manage_options' ) ) {
+				wp_admin_notice( esc_html( $reason ), [ 'type' => 'error' ] );
+			}
+		} );
+
+		// Without the plugin, the daemon's WP-CLI command does not exist and its own error does not say why.
+		if ( defined( 'WP_CLI' ) && constant( 'WP_CLI' ) ) {
+			\WP_CLI::warning( $reason );
+		}
+	}
+
+	/**
 	 * Loads the plugin.
 	 *
 	 * This is called after the integration is activated and configured.
@@ -129,6 +193,11 @@ class RealTimeCollaborationIntegration extends Integration {
 			 * but still adding it here as a safety measure i.e. if load() is called directly.
 			 */
 			if ( $this->is_loaded() ) {
+				return;
+			}
+
+			if ( $this->uses_wordpress_runtime() ) {
+				$this->load_wordpress_runtime();
 				return;
 			}
 
@@ -162,14 +231,20 @@ class RealTimeCollaborationIntegration extends Integration {
 	public function configure(): void {
 		$env_config = $this->get_env_config();
 
-		// Set up WebSocket authentication secret constant
-		if ( isset( $env_config['web_socket_auth_secret'] ) && ! defined( 'VIP_RTC_WS_AUTH_SECRET' ) ) {
-			define( 'VIP_RTC_WS_AUTH_SECRET', $env_config['web_socket_auth_secret'] );
-		}
-
 		// Set up WebSocket URL constant
 		if ( isset( $env_config['web_socket_url'] ) && ! defined( 'VIP_RTC_WS_URL' ) ) {
 			define( 'VIP_RTC_WS_URL', $env_config['web_socket_url'] );
+		}
+
+		// Sites with their own copy of the plugin's example adapter read the URL.
+		// The other constants are only for the Node.js server.
+		if ( $this->uses_wordpress_runtime() ) {
+			return;
+		}
+
+		// Set up WebSocket authentication secret constant
+		if ( isset( $env_config['web_socket_auth_secret'] ) && ! defined( 'VIP_RTC_WS_AUTH_SECRET' ) ) {
+			define( 'VIP_RTC_WS_AUTH_SECRET', $env_config['web_socket_auth_secret'] );
 		}
 
 		// Always enable WebSocket multiplexing. Older RTC plugin versions use it only when this

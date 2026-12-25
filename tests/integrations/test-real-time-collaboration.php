@@ -8,6 +8,7 @@
 
 namespace Automattic\VIP\Integrations;
 
+use WP_CLI;
 use WP_UnitTestCase;
 use Automattic\Test\Constant_Mocker;
 
@@ -176,5 +177,114 @@ class Real_Time_Collaboration_Integration_Test extends WP_UnitTestCase {
 			}
 		}
 		// phpcs:enable WordPressVIPMinimum.Functions.RestrictedFunctions.directory_mkdir, WordPressVIPMinimum.Functions.RestrictedFunctions.directory_rmdir, WordPressVIPMinimum.Functions.RestrictedFunctions.file_ops_file_put_contents
+	}
+
+	public function test_configure_skips_nodejs_constants_for_the_wordpress_runtime(): void {
+		$integration = new RealTimeCollaborationIntegration( $this->slug );
+		$integration->activate( [
+			'config' => [
+				'web_socket_runtime'     => 'wordpress',
+				'web_socket_auth_secret' => 'test-secret',
+				'web_socket_url'         => 'wss://test.example.com/_ws',
+			],
+		] );
+
+		$integration->configure();
+
+		$this->assertSame( 'wss://test.example.com/_ws', constant( 'VIP_RTC_WS_URL' ) );
+		$this->assertFalse( defined( 'VIP_RTC_WS_AUTH_SECRET' ) );
+		$this->assertFalse( defined( 'VIP_RTC_WS_MULTIPLEXING_ENABLED' ) );
+	}
+
+	public static function data_runtimes(): array {
+		$wordpress = [ 'web_socket_runtime' => 'wordpress' ];
+
+		return [
+			// A multisite gets no WebSocket URL, so this is its complete configuration.
+			'wordpress'                   => [ $wordpress, [], [ 'wp-rtc' ] ],
+			'nodejs'                      => [
+				[
+					'web_socket_runtime'     => 'nodejs',
+					'web_socket_auth_secret' => 'test-secret',
+					'web_socket_url'         => 'wss://test.example.com/_ws',
+				],
+				[],
+				[ 'gutenberg', 'rtc' ],
+			],
+			'wordpress, already loaded'   => [ $wordpress, [ 'constant' => 'WP_RTC_VERSION' ], [] ],
+			'wordpress, nodejs plugin'    => [ $wordpress, [ 'constant' => 'VIP_REAL_TIME_COLLABORATION__LOADED' ], [] ],
+			'wordpress, missing files'    => [ $wordpress, [ 'missing' => true ], [], false ],
+			'wordpress, Gutenberg active' => [ $wordpress, [ 'constant' => 'IS_GUTENBERG_PLUGIN' ], [], false, 'Real-time collaboration did not load because the Gutenberg plugin is active.' ],
+			'wordpress, old WP in WP-CLI' => [
+				$wordpress,
+				[
+					'requires' => '99.0',
+					'wp_cli'   => true,
+				],
+				[],
+				false,
+				'Real-time collaboration did not load because it requires WordPress 99.0 or later.',
+			],
+		];
+	}
+
+	/**
+	 * @dataProvider data_runtimes
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_runtime_selects_the_plugin( array $env_config, array $setup, array $expected_loads, bool $expected_active = true, string $expected_reason = '' ): void {
+		// phpcs:disable WordPressVIPMinimum.Functions.RestrictedFunctions.directory_mkdir, WordPressVIPMinimum.Functions.RestrictedFunctions.file_ops_file_put_contents -- Temporary plugin fixtures.
+		$root = get_temp_dir() . 'vip-rtc-' . wp_generate_password( 12, false );
+		\define( __NAMESPACE__ . '\\WPVIP_MU_PLUGIN_DIR', $root );
+		$plugins = [
+			'gutenberg-' . RealTimeCollaborationIntegration::VIP_RTC_GUTENBERG_VERSION . '/gutenberg.php' => 'gutenberg',
+			'vip-real-time-collaboration-' . RealTimeCollaborationIntegration::VIP_RTC_PLUGIN_VERSION . '/vip-real-time-collaboration.php' => 'rtc',
+		];
+		if ( ! isset( $setup['missing'] ) ) {
+			$plugins[ 'real-time-collaboration-' . RealTimeCollaborationIntegration::WP_RTC_PLUGIN_VERSION . '/real-time-collaboration.php' ] = 'wp-rtc';
+		}
+		foreach ( $plugins as $file => $name ) {
+			mkdir( dirname( "$root/vip-integrations/$file" ), 0700, true );
+			file_put_contents( "$root/vip-integrations/$file", "<?php\n/*\n * Requires at least: " . ( $setup['requires'] ?? '6.0' ) . "\n */\n\$GLOBALS['vip_rtc_fixture_loads'][] = '$name';" );
+		}
+		// phpcs:enable WordPressVIPMinimum.Functions.RestrictedFunctions.directory_mkdir, WordPressVIPMinimum.Functions.RestrictedFunctions.file_ops_file_put_contents
+
+		$GLOBALS['vip_rtc_fixture_loads'] = [];
+		$logger                           = new class() {
+			public array $warnings = [];
+
+			public function warning( string $message ): void {
+				$this->warnings[] = $message;
+			}
+		};
+		WP_CLI::set_logger( $logger );
+
+		$integration = new RealTimeCollaborationIntegration( $this->slug );
+		$integration->activate( [ 'config' => $env_config ] );
+		$integration->configure();
+		remove_all_actions( 'plugins_loaded' );
+		$integration->load();
+		// A copy in the site's own code loads after the integration is activated.
+		if ( isset( $setup['constant'] ) ) {
+			Constant_Mocker::define( $setup['constant'], true );
+		}
+		if ( isset( $setup['wp_cli'] ) ) {
+			Constant_Mocker::define( 'WP_CLI', true );
+		}
+		remove_all_actions( 'admin_notices' );
+		do_action( 'plugins_loaded' );
+		$this->rmdir( $root );
+		$this->delete_folders( $root );
+
+		$this->assertSame( $expected_loads, $GLOBALS['vip_rtc_fixture_loads'] );
+		$this->assertSame( [ 'wp-rtc' ] === $expected_loads, has_filter( 'wp_rtc_websocket_url' ) );
+		$this->assertSame( $expected_active, $integration->is_active() );
+
+		$this->assertSame( isset( $setup['wp_cli'] ) ? [ $expected_reason ] : [], $logger->warnings );
+
+		$this->assertSame( '', get_echo( 'do_action', [ 'admin_notices' ] ), 'Only administrators see the reason.' );
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+		$this->assertSame( $expected_reason, wp_strip_all_tags( get_echo( 'do_action', [ 'admin_notices' ] ), true ) );
 	}
 }
