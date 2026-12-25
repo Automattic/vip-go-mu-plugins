@@ -594,8 +594,7 @@ function wpcom_vip_meta_desc() {
 
 	$text = wpcom_vip_get_meta_desc();
 	if ( ! empty( $text ) ) {
-		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-		echo "\n<meta name=\"description\" content=\"$text\" />\n";
+		printf( "\n<meta name=\"description\" content=\"%s\" />\n", esc_attr( $text ) );
 	}
 }
 
@@ -643,6 +642,10 @@ function wpcom_vip_get_meta_desc() {
 
 	if ( is_single() || is_page() ) {
 		$post = $wp_query->post;
+
+		if ( post_password_required( $post ) ) {
+			return '';
+		}
 
 		// check for a custom field holding a description
 		if ( ! empty( $custom_field_key ) ) {
