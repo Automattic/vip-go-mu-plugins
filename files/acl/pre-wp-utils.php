@@ -70,7 +70,7 @@ function validate_path( $file_path ) {
 		return false;
 	}
 
-	$decoded = urldecode( $file_path );
+	$decoded = rawurldecode( $file_path );
 	if ( false !== strpos( $decoded, './' ) ) {
 		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped, WordPress.PHP.DevelopmentFunctions.error_log_trigger_error
 		trigger_error( sprintf( 'VIP Files ACL failed due to a possible path traversal attack (for %s)', htmlspecialchars( $file_path ) ), E_USER_WARNING );
@@ -97,7 +97,7 @@ function validate_path( $file_path ) {
  * @return array $file_paths Indexed array with two entries: 0 is the path before `/wp-content/uploads/` and 1 is the path + file after.
  */
 function sanitize_and_split_path( $file_path ) {
-	$decoded    = urldecode( $file_path );
+	$decoded    = rawurldecode( $file_path );
 	$compressed = preg_replace( '!/{2,}!', '/', $decoded );
 
 	// Strip the subsite directories the way the edge does before it serves the file, so this is the file that gets checked.
