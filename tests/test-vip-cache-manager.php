@@ -332,6 +332,64 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$this->assertEmpty( $this->cache_manager->get_queued_purge_urls() );
 	}
 
+	public function test_subdirectory_purge_permissions_require_manage_network_for_host_wide_actions(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		$admin = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		wp_set_current_user( $admin );
+
+		$get_actions = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'get_available_manual_purge_actions_config' );
+		$this->assertSame( [ 'site', 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+
+		foreach ( [ 'origin', 'uploads', 'static', 'private' ] as $scope ) {
+			$this->assertFalse( $this->can_purge( $scope ), $scope );
+		}
+
+		grant_super_admin( $admin );
+		try {
+			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+			foreach ( [ 'origin', 'uploads', 'static', 'private' ] as $scope ) {
+				$this->assertTrue( $this->can_purge( $scope ), $scope );
+			}
+		} finally {
+			revoke_super_admin( $admin );
+		}
+	}
+
+	public function test_subdirectory_url_purges_are_limited_to_the_current_site(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		$network = get_network();
+		$site_id = self::factory()->blog->create( [
+			'domain' => $network->domain,
+			'path'   => $network->path . 'news/',
+		] );
+		$sibling = self::factory()->blog->create( [
+			'domain' => $network->domain,
+			'path'   => $network->path . 'newsroom/',
+		] );
+		$root    = home_url( '/article/' );
+		$allowed = home_url( '/news/article/' );
+		$outside = get_home_url( $sibling, '/article/' );
+
+		$is_user_purgeable_url = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'is_user_purgeable_url' );
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$this->assertTrue( $is_user_purgeable_url->invoke( $this->cache_manager, $root ) );
+		$this->assertFalse( $is_user_purgeable_url->invoke( $this->cache_manager, $allowed ) );
+
+		switch_to_blog( $site_id );
+		try {
+			$this->assertTrue( $is_user_purgeable_url->invoke( $this->cache_manager, $allowed ) );
+			$this->assertFalse( $is_user_purgeable_url->invoke( $this->cache_manager, $outside ) );
+		} finally {
+			restore_current_blog();
+		}
+	}
+
 	public function get_urls_outside_the_site(): array {
 		return [
 			'other host'            => [ 'https://example.net/page/' ],
@@ -489,6 +547,14 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 	}
 
 	public function test_render_dashboard_widget_dropdown_only_shows_allowed_scopes() {
+		$user_id = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		wp_set_current_user( $user_id );
+
+		// Give the fixture access to host-wide actions so this test isolates the scope filter.
+		if ( is_multisite() ) {
+			grant_super_admin( $user_id );
+		}
+
 		$callback = static function ( $can_purge_cache, $user, $scope ) {
 			return in_array( $scope, [ 'url', 'origin' ], true );
 		};
@@ -501,6 +567,9 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			$widget_html = (string) ob_get_clean();
 		} finally {
 			remove_filter( 'vip_cache_manager_can_purge_cache', $callback, 10 );
+			if ( is_multisite() ) {
+				revoke_super_admin( $user_id );
+			}
 		}
 
 		$this->assertStringContainsString( 'value="url"', $widget_html, 'URL action should be visible when URL scope is allowed.' );
