@@ -25,6 +25,47 @@ class HealthCommand extends \WPCOM_VIP_CLI_Command {
 	}
 
 	/**
+	 * Inspect the active Elasticsearch mappings without changing any indices.
+	 *
+	 * [--indexables=<slugs>]
+	 * : Comma-separated indexable slugs.
+	 *
+	 * [--format=<format>]
+	 * : table or json.
+	 *
+	 * [--strict]
+	 * : Exit nonzero unless every checked index is compatible.
+	 *
+	 * @subcommand validate-mappings
+	 */
+	public function validate_mappings( $args, $assoc_args ) {
+		$format = $assoc_args['format'] ?? 'table';
+		if ( ! in_array( $format, [ 'table', 'json' ], true ) ) {
+			WP_CLI::error( 'Use --format=table or --format=json.' );
+		}
+		$slugs   = isset( $assoc_args['indexables'] ) ? array_map( 'trim', explode( ',', $assoc_args['indexables'] ) ) : [];
+		$health  = new \Automattic\VIP\Search\Health( \Automattic\VIP\Search\Search::instance() );
+		$rows    = $health->inspect_mappings( $slugs );
+		$missing = array_diff( $slugs, array_keys( $rows ) );
+		if ( $missing ) {
+			WP_CLI::error( 'Unregistered indexables: ' . implode( ', ', $missing ) );
+		}
+		if ( 'json' === $format ) {
+			WP_CLI::line( wp_json_encode( array_values( $rows ) ) );
+		} else {
+			$table = array_map( static function ( $row ) {
+				$row['reasons'] = implode( ', ', $row['reasons'] );
+				return $row;
+			}, $rows );
+			\WP_CLI\Utils\format_items( 'table', $table, [ 'index', 'indexable', 'status', 'reasons' ] );
+		}
+		$statuses = array_column( $rows, 'status' );
+		if ( in_array( 'error', $statuses, true ) || ( isset( $assoc_args['strict'] ) && array_diff( $statuses, [ 'compatible' ] ) ) ) {
+			WP_CLI::halt( 1 );
+		}
+	}
+
+	/**
 	 * Stop an ongoing validate-contents from continuing to be run.
 	 *
 	 * @subcommand stop-validate-contents

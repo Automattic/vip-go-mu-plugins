@@ -1959,4 +1959,52 @@ class Versioning_Test extends WP_UnitTestCase {
 		}
 		return $request;
 	}
+
+	public function test_retry_interrupted_creation_only_recovers_its_own_index() {
+		// Search reads the PHP constant directly, while Versioning uses the mockable constant() wrapper.
+		Constant_Mocker::undefine( 'FILES_CLIENT_SITE_ID' );
+		Constant_Mocker::define( 'FILES_CLIENT_SITE_ID', FILES_CLIENT_SITE_ID );
+		$post     = Indexables::factory()->get( 'post' );
+		$versions = self::$version_instance;
+		$name     = $versions->get_index_name( $post, 2 );
+		add_filter( 'ep_post_mapping_version', static fn() => '7-0.php' );
+		$token     = null;
+		$puts      = 0;
+		$fail_head = true;
+		$foreign   = false;
+		add_filter( 'ep_do_intercept_request', static function ( $response, $query, $args, $failures, $type ) use ( &$token, &$puts, &$fail_head, &$foreign, $name ) {
+			if ( 'put_mapping' === $type ) {
+				++$puts;
+				self::assertStringContainsString( $name, $query['url'] );
+				self::assertStringContainsString( 'vip_creation_id', $args['body'] );
+				$token = json_decode( $args['body'], true )['mappings']['_meta']['vip_creation_id'] ?? null;
+				return self::es_response();
+			}
+			if ( 'index_exists' === $type && $fail_head ) {
+				return new WP_Error( 'timeout' );
+			}
+			if ( 'get_mapping' === $type ) {
+				return self::es_response( wp_json_encode( [
+					$name => [
+						'mappings' => [
+							'_meta' => [
+								'vip_creation_id' => $foreign ? 'other' : $token,
+								'mapping_version' => '1',
+							],
+						],
+					],
+				] ) );
+			}
+			return $response;
+		}, PHP_INT_MAX, 5 );
+		$this->assertSame( 'es-new-index-non-existence', $versions->add_version( $post )->get_error_code() );
+		$fail_head = false;
+		$this->assertNotEmpty( $token );
+		$this->assertArrayNotHasKey( 2, $versions->get_versions( $post ) );
+		$foreign = true;
+		$this->assertWPError( $versions->add_version( $post ) );
+		$foreign = false;
+		$this->assertSame( 2, $versions->add_version( $post )['number'] );
+		$this->assertSame( 1, $puts );
+	}
 }

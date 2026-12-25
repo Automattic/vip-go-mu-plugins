@@ -169,7 +169,13 @@ class SettingsHealthJob_Test extends WP_UnitTestCase {
 	public function test__maybe_process_build__two_version_existence() {
 		$indexable = Indexables::factory()->get( 'post' );
 
-		$this->version_instance->add_version( $indexable );
+		// Seed both versions explicitly. A failed ES mapping request no longer registers a version.
+		$versions    = $this->version_instance->get_versions( $indexable );
+		$versions[2] = [
+			'number' => 2,
+			'active' => false,
+		];
+		$this->assertTrue( $this->version_instance->update_versions( $indexable, $versions ) );
 
 		$stub = $this->stub_job();
 
@@ -180,6 +186,17 @@ class SettingsHealthJob_Test extends WP_UnitTestCase {
 
 		$event = wp_next_scheduled( SettingsHealthJob::CRON_EVENT_BUILD_NAME, [ $indexable->slug ] );
 		$this->assertFalse( $event );
+	}
+
+	public function test_failed_version_creation_can_be_retried_after_lock_contention() {
+		$job             = $this->stub_job();
+		$job->indexables = Indexables::factory();
+		$job->expects( $this->once() )->method( 'send_alert' );
+		add_option( 'vip_search_index_mutation_lock', time() . ':peer', '', false );
+		$job->build_new_index( 'post' );
+		$this->assertFalse( get_option( SettingsHealthJob::BUILD_LOCK_NAME ) );
+		$job->maybe_process_build( $job->indexables->get( 'post' ) );
+		$this->assertIsInt( wp_next_scheduled( SettingsHealthJob::CRON_EVENT_BUILD_NAME, [ 'post' ] ) );
 	}
 
 	public function test__maybe_process_build__locks() {
