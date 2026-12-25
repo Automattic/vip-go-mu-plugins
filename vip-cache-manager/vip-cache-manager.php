@@ -1274,15 +1274,54 @@ class WPCOM_VIP_Cache_Manager {
 			return false;
 		}
 
-		// Paths under `/.vip/` are reserved for platform purges, and also match when percent-encoded.
-		return false === stripos( rawurldecode( $parsed['path'] ?? '' ), '/.vip/' );
+		$path = rawurldecode( $parsed['path'] ?? '/' );
+
+		// Paths under `/.vip/` are reserved for platform purges.
+		if ( false !== stripos( $path, '/.vip/' ) ) {
+			return false;
+		}
+
+		if ( ! $this->requires_site_scoped_purges() ) {
+			return true;
+		}
+
+		// Reject ambiguous paths rather than authorize a different path than the edge may use.
+		if ( preg_match( '~(?:^|/)\.{1,2}(?:/|$)|[\x00-\x1f\x7f\x5c%]|//~', $path ) ) {
+			return false;
+		}
+
+		$site      = get_site();
+		$site_path = trailingslashit( $site->path );
+		if ( ! str_starts_with( trailingslashit( $path ), $site_path ) ) {
+			return false;
+		}
+
+		// A root or parent site's prefix can also contain another site's path.
+		$target_site = get_site_by_path( $site->domain, $path );
+		return $target_site && $site->blog_id === $target_site->blog_id;
+	}
+
+	private function requires_site_scoped_purges(): bool {
+		return is_multisite() && ! is_subdomain_install() && ! current_user_can( 'manage_network' );
 	}
 
 	private function can_purge_cache( ?string $scope = null ): bool {
-		return ( function_exists( 'is_proxied_automattician' ) && is_proxied_automattician() ) || $this->current_user_can_purge_cache( $scope );
+		if ( function_exists( 'is_proxied_automattician' ) && is_proxied_automattician() ) {
+			return $this->is_purge_scope_allowed( $scope );
+		}
+
+		return $this->current_user_can_purge_cache( $scope );
+	}
+
+	private function is_purge_scope_allowed( ?string $scope ): bool {
+		return ! in_array( $scope, [ 'origin', 'uploads', 'static', 'private' ], true ) || ! $this->requires_site_scoped_purges();
 	}
 
 	private function current_user_can_purge_cache( ?string $scope = null ): bool {
+		if ( ! $this->is_purge_scope_allowed( $scope ) ) {
+			return false;
+		}
+
 		return apply_filters( 'vip_cache_manager_can_purge_cache', current_user_can( 'edit_others_posts' ), wp_get_current_user(), $scope );
 	}
 }
