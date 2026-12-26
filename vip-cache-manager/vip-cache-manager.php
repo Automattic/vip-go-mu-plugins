@@ -192,6 +192,7 @@ class WPCOM_VIP_Cache_Manager {
 				'description' => __( 'Purge all WordPress responses from origin, deployed static asset files, site files uploaded to the VIP File System, and private file visibility metadata.', 'vip-cache-manager' ),
 				'callback'    => 'purge_site_cache',
 				'message'     => __( 'Purge queued for entire site.', 'vip-cache-manager' ),
+				'host_wide'   => '/' === trailingslashit( (string) wp_parse_url( home_url(), PHP_URL_PATH ) ),
 				'stat'        => 'dashboard-site-purge',
 			],
 			'url'     => [
@@ -213,8 +214,8 @@ class WPCOM_VIP_Cache_Manager {
 				'stat'        => 'dashboard-origin-purge',
 			],
 			'uploads' => [
-				'label'       => __( 'Purge files uploaded to the VIP File System for this site', 'vip-cache-manager' ),
-				'description' => __( 'Purge the cache for all files that were uploaded to the VIP File System for this site.', 'vip-cache-manager' ),
+				'label'       => __( 'Purge uploaded files for the entire host', 'vip-cache-manager' ),
+				'description' => __( 'Purge all cached VIP File System uploads on this host, including uploads from other sites that share the host.', 'vip-cache-manager' ),
 				'callback'    => 'purge_uploads_cache',
 				'message'     => __( 'Purge queued for uploaded files.', 'vip-cache-manager' ),
 				'host_wide'   => true,
@@ -383,6 +384,10 @@ class WPCOM_VIP_Cache_Manager {
 		echo '</div>';
 
 		echo '<p id="vip-cache-manager-dashboard-description" class="description"></p>';
+
+		if ( $this->requires_site_scoped_purges() ) {
+			echo '<p class="description">' . esc_html__( 'You can only purge URLs under this site’s path. Ask a network administrator to purge uploads or static assets served outside that path.', 'vip-cache-manager' ) . '</p>';
+		}
 
 		printf(
 			'<p><button type="submit" class="button button-primary">%s</button></p>',

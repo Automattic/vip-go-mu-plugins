@@ -341,16 +341,29 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		wp_set_current_user( $admin );
 
 		$get_actions = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'get_available_manual_purge_actions_config' );
-		$this->assertSame( [ 'site', 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+		$this->assertSame( [ 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
 
-		foreach ( [ 'origin', 'uploads', 'static', 'private' ] as $scope ) {
+		$network = get_network();
+		$subsite = self::factory()->blog->create( [
+			'domain'  => $network->domain,
+			'path'    => $network->path . 'news/',
+			'user_id' => $admin,
+		] );
+		switch_to_blog( $subsite );
+		try {
+			$this->assertSame( [ 'site', 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+		} finally {
+			restore_current_blog();
+		}
+
+		foreach ( [ 'site', 'origin', 'uploads', 'static', 'private' ] as $scope ) {
 			$this->assertFalse( $this->can_purge( $scope ), $scope );
 		}
 
 		grant_super_admin( $admin );
 		try {
 			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
-			foreach ( [ 'origin', 'uploads', 'static', 'private' ] as $scope ) {
+			foreach ( [ 'site', 'origin', 'uploads', 'static', 'private' ] as $scope ) {
 				$this->assertTrue( $this->can_purge( $scope ), $scope );
 			}
 		} finally {
@@ -398,6 +411,40 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		}
 	}
 
+	public function test_subdirectory_purge_batch_accepts_paths_owned_by_current_site(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		$site        = get_site();
+		$batch_check = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'batch_paths_have_only_current_site' );
+		$this->assertTrue( $batch_check->invoke( $this->cache_manager, $site, [
+			$site->path . 'section/article/',
+			$site->path . 'another-article/',
+		] ) );
+	}
+
+	public function test_subdirectory_purge_batch_honors_custom_site_routing(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$allowed       = home_url( '/article/' );
+		$unmapped      = home_url( '/unmapped/' );
+		$unmapped_path = wp_parse_url( $unmapped, PHP_URL_PATH );
+		$filter_urls   = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'filter_user_purgeable_urls' );
+
+		// Model a routing override that deliberately leaves one path without a site.
+		$route = static fn ( $site, $domain, $path ) => $unmapped_path === $path ? false : $site;
+		add_filter( 'pre_get_site_by_path', $route, 10, 3 );
+		try {
+			$this->assertSame( [ $allowed ], $filter_urls->invoke( $this->cache_manager, [ $allowed, $unmapped ] ) );
+		} finally {
+			remove_filter( 'pre_get_site_by_path', $route, 10 );
+		}
+	}
+
 	public function get_ambiguous_purge_paths(): array {
 		return [
 			'dot segment'       => [ '/section/./article/' ],
@@ -422,7 +469,17 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$this->assertFalse( $is_user_purgeable_url->invoke( $this->cache_manager, home_url( $path ) ) );
 	}
 
-	public function test_dashboard_rejects_host_wide_purge_with_permissive_filter(): void {
+	public function get_host_wide_dashboard_actions(): array {
+		return [
+			'root site' => [ 'site' ],
+			'origin'    => [ 'origin' ],
+		];
+	}
+
+	/**
+	 * @dataProvider get_host_wide_dashboard_actions
+	 */
+	public function test_dashboard_rejects_host_wide_purge_with_permissive_filter( string $action ): void {
 		if ( ! is_multisite() || is_subdomain_install() ) {
 			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
 		}
@@ -433,7 +490,7 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		try {
 			$response = $this->dispatch_purge_ajax( 'wp_ajax_vip_cache_manager_dashboard_purge', [
 				'nonce'        => wp_create_nonce( 'vip_cache_manager_dashboard_purge' ),
-				'purge_action' => 'origin',
+				'purge_action' => $action,
 			] );
 		} finally {
 			remove_filter( 'vip_cache_manager_can_purge_cache', $allow_purge );
@@ -588,7 +645,7 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		}, 10, 3 );
 
 		$this->assertTrue( $this->can_purge( 'url' ), 'URL scope should be allowed by the filter callback.' );
-		$this->assertFalse( $this->can_purge( 'site' ), 'Non-URL scope should be denied by the filter callback.' );
+		$this->assertFalse( $this->can_purge( 'site' ), 'The subscriber should not be allowed to purge the whole site.' );
 		$this->assertFalse( $this->can_purge(), 'No scope should be denied by the filter callback.' );
 
 		[ $can_purge_cache, $user, $scope ] = $calls[0];
@@ -596,8 +653,8 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$this->assertInstanceOf( WP_User::class, $user, 'Current user should be passed to the permission filter.' );
 		$this->assertSame( $user_id, $user->ID, 'Permission filter should receive the current user ID.' );
 		$this->assertSame( 'url', $scope, 'Scope should be passed to the permission filter.' );
-		$this->assertSame( 'site', $calls[1][2], 'Scope should be passed to the permission filter.' );
-		$this->assertNull( $calls[2][2], 'Scope should default to null when no specific purge context is provided.' );
+		$expected_scopes = is_multisite() && ! is_subdomain_install() ? [ 'url', null ] : [ 'url', 'site', null ];
+		$this->assertSame( $expected_scopes, array_column( $calls, 2 ), 'Host-wide authorization must run before the permission filter.' );
 	}
 
 	public function test_render_dashboard_widget_dropdown_only_shows_allowed_scopes() {
