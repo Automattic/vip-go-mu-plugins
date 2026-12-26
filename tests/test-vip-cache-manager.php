@@ -381,6 +381,14 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$this->assertTrue( $is_user_purgeable_url->invoke( $this->cache_manager, $root ) );
 		$this->assertFalse( $is_user_purgeable_url->invoke( $this->cache_manager, $allowed ) );
 
+		$filter_urls = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'filter_user_purgeable_urls' );
+		$another     = home_url( '/another-article/' );
+		$this->assertSame( [ $root, $another ], $filter_urls->invoke( $this->cache_manager, [ $root, $another ] ) );
+		$this->assertSame( [
+			0 => $root,
+			2 => $another,
+		], $filter_urls->invoke( $this->cache_manager, [ $root, $allowed, $another ] ) );
+
 		switch_to_blog( $site_id );
 		try {
 			$this->assertTrue( $is_user_purgeable_url->invoke( $this->cache_manager, $allowed ) );
@@ -388,6 +396,52 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		} finally {
 			restore_current_blog();
 		}
+	}
+
+	public function get_ambiguous_purge_paths(): array {
+		return [
+			'dot segment'       => [ '/section/./article/' ],
+			'parent segment'    => [ '/section/../article/' ],
+			'encoded backslash' => [ '/section%5Carticle/' ],
+			'encoded percent'   => [ '/section%25article/' ],
+			'repeated slash'    => [ '/section//article/' ],
+		];
+	}
+
+	/**
+	 * @dataProvider get_ambiguous_purge_paths
+	 */
+	public function test_subdirectory_url_purges_reject_ambiguous_paths( string $path ): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$is_user_purgeable_url = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'is_user_purgeable_url' );
+
+		$this->assertFalse( $is_user_purgeable_url->invoke( $this->cache_manager, home_url( $path ) ) );
+	}
+
+	public function test_dashboard_rejects_host_wide_purge_with_permissive_filter(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+		$allow_purge = static fn () => true;
+		add_filter( 'vip_cache_manager_can_purge_cache', $allow_purge );
+		try {
+			$response = $this->dispatch_purge_ajax( 'wp_ajax_vip_cache_manager_dashboard_purge', [
+				'nonce'        => wp_create_nonce( 'vip_cache_manager_dashboard_purge' ),
+				'purge_action' => 'origin',
+			] );
+		} finally {
+			remove_filter( 'vip_cache_manager_can_purge_cache', $allow_purge );
+		}
+
+		$this->assertFalse( $response['success'] );
+		$this->assertSame( [ 'message' => 'Unauthorized.' ], $response['data'] );
+		$this->assertEmpty( $this->cache_manager->get_queued_purge_urls() );
 	}
 
 	public function get_urls_outside_the_site(): array {
