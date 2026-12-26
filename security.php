@@ -470,7 +470,6 @@ function wpcom_vip_login_limiter_on_success( $username ) {
 	$cache_keys = _vip_login_cache_keys( $username );
 
 	wp_cache_decr( $cache_keys['ip_username_cache_key'], 1, CACHE_GROUP_LOGIN_LIMIT );
-	wp_cache_decr( $cache_keys['ip_cache_key'], 1, CACHE_GROUP_LOGIN_LIMIT );
 }
 add_action( 'wp_login', 'wpcom_vip_login_limiter_on_success' );
 
