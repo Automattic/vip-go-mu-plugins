@@ -205,6 +205,179 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$this->assertEquals( $errors->get_error_code(), 'lost_password_limit_exceeded' );
 	}
 
+	public function test_atomic_password_reset_reuses_legacy_counters_and_locks() {
+		global $wp_object_cache;
+
+		$original_cache     = $wp_object_cache;
+		$cache              = new VIP_Auth_TTL_Test_Cache();
+		$group              = CACHE_GROUP_LOST_PASSWORD_LIMIT;
+		$keys               = _vip_login_cache_keys( $this->test_username );
+		$pair_key           = $keys['ip_username_cache_key'];
+		$ip_key             = $keys['ip_cache_key'];
+		$cache->timed_group = $group;
+		$wp_object_cache    = $cache;
+
+		try {
+			// Legacy workers can leave live counters behind when the flag is enabled.
+			wp_cache_add( $pair_key, 2, $group, 60 );
+			wp_cache_add( $ip_key, 2, $group, 60 );
+			$cache->now = 30;
+
+			$this->assertTrue( _vip_admit_password_reset( $cache, $this->test_username ) );
+			$this->assertSame( 3, wp_cache_get( $pair_key, $group ) );
+			$this->assertSame( 3, wp_cache_get( $ip_key, $group ) );
+			$this->assertTrue( wp_cache_get( CACHE_KEY_LOCK_PREFIX . $pair_key, $group ) );
+			$this->assertFalse( wp_cache_get( CACHE_KEY_LOCK_PREFIX . $ip_key, $group ) );
+
+			// Both admission modes must honour the lock without charging another attempt.
+			$this->assertSame( 'lost_password_limit_exceeded', _vip_admit_password_reset( $cache, $this->test_username )->get_error_code() );
+			$this->assertSame( 'lost_password_limit_exceeded', wpcom_vip_username_is_limited( $this->test_username, $group )->get_error_code() );
+			$this->assertSame( 3, wp_cache_get( $pair_key, $group ) );
+
+			$cache->now = 60;
+			$this->assertFalse( wp_cache_get( $pair_key, $group ) );
+			$this->assertFalse( wp_cache_get( $ip_key, $group ) );
+			$this->assertTrue( wp_cache_get( CACHE_KEY_LOCK_PREFIX . $pair_key, $group ) );
+		} finally {
+			$wp_object_cache = $original_cache;
+		}
+	}
+
+	public function test_atomic_password_reset_denies_final_slot_when_lock_generation_is_unknown() {
+		$cache = new class() extends VIP_Auth_TTL_Test_Cache {
+			public function add_with_status( string $key, string $group, mixed $data, int $expiration ): string {
+				// Model a lock published after the initial lock read and before this write.
+				$this->add( $key, $data, $group, $expiration );
+				return parent::add_with_status( $key, $group, $data, $expiration );
+			}
+		};
+		$group = CACHE_GROUP_LOST_PASSWORD_LIMIT;
+		$keys  = _vip_login_cache_keys( $this->test_username );
+		$cache->add( $keys['ip_username_cache_key'], 2, $group );
+
+		$result = _vip_admit_password_reset( $cache, $this->test_username );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'lost_password_limit_exceeded', $result->get_error_code() );
+		$this->assertSame( 3, $cache->get( $keys['ip_username_cache_key'], $group ) );
+		$this->assertTrue( $cache->get( CACHE_KEY_LOCK_PREFIX . $keys['ip_username_cache_key'], $group ) );
+	}
+
+	public function test_atomic_password_reset_honors_a_lock_published_as_the_counter_expires() {
+		$cache              = new class() extends VIP_Auth_TTL_Test_Cache {
+			public function increment_or_add( string $key, string $group, int $expiration ): int|false {
+				$this->add( CACHE_KEY_LOCK_PREFIX . $key, true, $group, 60 );
+				$this->now = 10;
+				$this->get( $key, $group );
+				return parent::increment_or_add( $key, $group, $expiration );
+			}
+		};
+		$group              = CACHE_GROUP_LOST_PASSWORD_LIMIT;
+		$keys               = _vip_login_cache_keys( $this->test_username );
+		$cache->timed_group = $group;
+		$cache->add( $keys['ip_username_cache_key'], 3, $group, 10 );
+
+		$result = _vip_admit_password_reset( $cache, $this->test_username );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'lost_password_limit_exceeded', $result->get_error_code() );
+		$this->assertFalse( $cache->get( $keys['ip_cache_key'], $group ) );
+	}
+
+	public function test_atomic_password_reset_denies_overage_in_a_later_quota() {
+		$cache = new VIP_Auth_TTL_Test_Cache();
+		$group = CACHE_GROUP_LOST_PASSWORD_LIMIT;
+		$keys  = _vip_login_cache_keys( $this->test_username );
+		$cache->add( $keys['ip_username_cache_key'], 2, $group );
+		$cache->add( $keys['ip_cache_key'], 3, $group );
+
+		$result = _vip_admit_password_reset( $cache, $this->test_username );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'lost_password_limit_exceeded', $result->get_error_code() );
+	}
+
+	public function test_atomic_password_reset_returns_temporary_error_on_unconfirmed_charge() {
+		global $wp_object_cache;
+
+		$original_cache              = $wp_object_cache;
+		$cache                       = new VIP_Auth_TTL_Test_Cache();
+		$group                       = CACHE_GROUP_LOST_PASSWORD_LIMIT;
+		$keys                        = _vip_login_cache_keys( $this->test_username );
+		$cache->failed_increment_key = $keys['ip_cache_key'];
+		$wp_object_cache             = $cache;
+
+		Constant_Mocker::define( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT', true );
+		try {
+			$_POST  = [ 'user_login' => $this->test_username ];
+			$errors = new WP_Error();
+			do_action( 'lostpassword_post', $errors, false );
+
+			$this->assertSame( 'vip_password_reset_limit_unavailable', $errors->get_error_code() );
+			$this->assertSame( 1, wp_cache_get( $keys['ip_username_cache_key'], $group ) );
+			$this->assertFalse( wp_cache_get( $keys['username_cache_key'], $group ) );
+		} finally {
+			Constant_Mocker::undefine( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT' );
+			$wp_object_cache = $original_cache;
+		}
+	}
+
+	public function test_atomic_password_reset_denies_admission_if_the_namespace_rotates() {
+		$cache = new class() extends VIP_Auth_TTL_Test_Cache {
+			private string $prefix = '1:';
+
+			public function get_atomic_counter_prefix( string $group ): string|false {
+				return $this->prefix;
+			}
+
+			public function increment_or_add( string $key, string $group, int $expiration, ?string $prefix = null ): int|false {
+				$count        = parent::increment_or_add( ( $prefix ?? $this->prefix ) . $key, $group, $expiration );
+				$this->prefix = '2:';
+
+				return $count;
+			}
+		};
+
+		$result = _vip_admit_password_reset( $cache, $this->test_username );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'vip_password_reset_limit_unavailable', $result->get_error_code() );
+
+		foreach ( _vip_login_cache_keys( $this->test_username ) as $key ) {
+			$this->assertSame( 1, $cache->get( '1:' . $key, CACHE_GROUP_LOST_PASSWORD_LIMIT ) );
+			$this->assertFalse( $cache->get( '2:' . $key, CACHE_GROUP_LOST_PASSWORD_LIMIT ) );
+		}
+	}
+
+	public function test_atomic_password_reset_falls_back_on_an_unsupported_cache() {
+		global $wp_object_cache;
+
+		$original_cache  = $wp_object_cache;
+		$group           = CACHE_GROUP_LOST_PASSWORD_LIMIT;
+		$keys            = _vip_login_cache_keys( $this->test_username );
+		$before          = did_action( 'vip_password_reset_limit_legacy_fallback' );
+		$wp_object_cache = new class() extends VIP_Auth_TTL_Test_Cache {
+			public function supports_atomic_counters( string $group ): bool {
+				return false;
+			}
+		};
+
+		Constant_Mocker::define( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT', true );
+		try {
+			$errors           = new WP_Error();
+			$user             = new WP_User();
+			$user->user_login = $this->test_username;
+			do_action( 'lostpassword_post', $errors, $user );
+
+			$this->assertFalse( $errors->has_errors() );
+			$this->assertSame( $before + 1, did_action( 'vip_password_reset_limit_legacy_fallback' ) );
+			$this->assertSame( 1, wp_cache_get( $keys['ip_cache_key'], $group ) );
+		} finally {
+			Constant_Mocker::undefine( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT' );
+			$wp_object_cache = $original_cache;
+		}
+	}
+
 	/**
 	 * Failed authentication must accumulate counters and deny correct credentials at the threshold.
 	 */

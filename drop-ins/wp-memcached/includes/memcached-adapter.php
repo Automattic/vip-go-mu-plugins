@@ -124,6 +124,76 @@ class Memcached_Adapter implements Adapter_Interface {
 	}
 
 	/**
+	 * Read a persistent value, distinguishing a miss from a backend failure.
+	 *
+	 * @return array{status: 'found', value: mixed}|array{status: 'missing'|'error'}
+	 */
+	public function get_with_status( string $key, string $group ): array {
+		$mc    = $this->get_connection( $group );
+		$value = $mc->get( $this->normalize_key( $key ) );
+		$code  = $mc->getResultCode();
+
+		if ( \Memcached::RES_NOTFOUND === $code ) {
+			return [ 'status' => 'missing' ];
+		}
+
+		if ( \Memcached::RES_SUCCESS !== $code ) {
+			return [ 'status' => 'error' ];
+		}
+
+		return [ 'status' => 'found', 'value' => $value ];
+	}
+
+	/**
+	 * Add a persistent value only if absent.
+	 *
+	 * @return 'stored'|'conflict'|'error'
+	 */
+	public function add_with_status( string $key, string $group, mixed $data, int $expiration ): string {
+		$mc     = $this->get_connection( $group );
+		$stored = $mc->add( $this->normalize_key( $key ), $data, $expiration );
+		$code   = $mc->getResultCode();
+
+		if ( ! $stored && in_array( $code, [ \Memcached::RES_NOTSTORED, \Memcached::RES_DATA_EXISTS ], true ) ) {
+			return 'conflict';
+		}
+
+		return $stored && \Memcached::RES_SUCCESS === $code ? 'stored' : 'error';
+	}
+
+	/**
+	 * Charge one attempt without changing an existing counter's expiration.
+	 *
+	 * @return int|false The confirmed count, or false if the update could not be confirmed.
+	 */
+	public function increment_or_add( string $key, string $group, int $expiration ): int|false {
+		$mc = $this->get_connection( $group );
+
+		for ( $attempt = 0; $attempt < 5; ++$attempt ) {
+			$count = $mc->increment( $this->normalize_key( $key ), 1 );
+			$code  = $mc->getResultCode();
+
+			if ( \Memcached::RES_SUCCESS === $code && is_int( $count ) && $count > 0 ) {
+				return $count;
+			}
+
+			if ( \Memcached::RES_NOTFOUND !== $code ) {
+				return false;
+			}
+
+			$result = $this->add_with_status( $key, $group, 1, $expiration );
+			if ( 'stored' === $result ) {
+				return 1;
+			}
+			if ( 'conflict' !== $result ) {
+				return false;
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * Replace the item under an existing key.
 	 *
 	 * @param string $key              The full key, including group & flush prefixes.
@@ -325,6 +395,31 @@ class Memcached_Adapter implements Adapter_Interface {
 		}
 
 		return $values;
+	}
+
+	/**
+	 * Read the latest namespace from the same replicas as the regular cache.
+	 * Return false when the namespace cannot be confirmed.
+	 */
+	public function get_confirmed_flush_number( string $key ): int|false {
+		$mc     = $this->connections['default'];
+		$latest = 0;
+
+		foreach ( $this->redundancy_server_keys as $server_key ) {
+			$value = $mc->getByKey( $server_key, $key );
+			$code  = $mc->getResultCode();
+
+			if ( \Memcached::RES_NOTFOUND === $code ) {
+				continue;
+			}
+			if ( \Memcached::RES_SUCCESS !== $code || ! is_int( $value ) || $value <= 0 ) {
+				return false;
+			}
+
+			$latest = max( $latest, $value );
+		}
+
+		return $latest > 0 ? $latest : false;
 	}
 
 	/*

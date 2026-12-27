@@ -15,45 +15,86 @@ class Test_Concurrency_Shared_Cache extends TestCase {
 	 * A limit of one must admit only one worker and release both increments.
 	 */
 	public function test_two_workers_share_atomic_counter(): void {
-		if ( ! getenv( 'VIP_TEST_MEMCACHED_SERVER' ) || ! extension_loaded( 'memcached' ) || ! function_exists( 'proc_open' ) ) {
-			if ( getenv( 'VIP_TEST_REQUIRE_SHARED_CACHE' ) ) {
-				self::fail( 'Shared-cache CI profile requires VIP_TEST_MEMCACHED_SERVER, the memcached extension and proc_open.' );
-			}
-			self::markTestSkipped( 'Requires VIP_TEST_MEMCACHED_SERVER, the memcached extension and proc_open; see docs/testing.md.' );
-		}
+		$this->require_shared_cache();
 
 		$salt    = 'vip-concurrency-' . bin2hex( random_bytes( 16 ) );
 		$workers = [];
 		try {
 			$this->exercise_workers( $salt, $workers );
 		} finally {
-			foreach ( $workers as $worker ) {
-				if ( is_resource( $worker['process'] ) ) {
-					proc_terminate( $worker['process'] );
-					foreach ( $worker['pipes'] as $pipe ) {
-						if ( is_resource( $pipe ) ) {
-							fclose( $pipe );
-						}
-					}
-					proc_close( $worker['process'] );
-				}
-			}
+			$this->terminate_workers( $workers );
 			// A failed assertion may precede the final count read. Always remove
 			// this run's persistent counter from a separate cache reader.
 			$cleanup = $this->start_worker( $salt, 'cleanup' );
 			try {
 				$this->complete_cleanup_worker( $cleanup );
 			} finally {
-				if ( is_resource( $cleanup['process'] ) ) {
-					proc_terminate( $cleanup['process'] );
-					foreach ( $cleanup['pipes'] as $pipe ) {
-						if ( is_resource( $pipe ) ) {
-							fclose( $pipe );
-						}
-					}
-					proc_close( $cleanup['process'] );
+				$this->terminate_workers( [ $cleanup ] );
+			}
+		}
+	}
+
+	public function test_atomic_counter_reuses_legacy_namespace(): void {
+		$result = $this->run_cache_worker( 'atomic-counter' );
+
+		self::assertSame( [ true, $this->found_legacy_counter(), 8, 8 ], $result );
+	}
+
+	public function test_atomic_counter_reuses_global_password_reset_namespace(): void {
+		$result = $this->run_cache_worker( 'global-reset-counter' );
+
+		self::assertSame( [ true, $this->found_legacy_counter(), 8, 8 ], $result );
+	}
+
+	private function found_legacy_counter(): array {
+		return [
+			'status' => 'found',
+			'value'  => 7,
+		];
+	}
+
+	public function test_atomic_counter_does_not_create_missing_namespace(): void {
+		$result = $this->run_cache_worker( 'missing-namespace' );
+
+		self::assertSame( [ [ 'status' => 'error' ], 'error', false, false ], $result );
+	}
+
+	private function run_cache_worker( string $mode ): array {
+		$this->require_shared_cache();
+
+		$salt   = 'vip-atomic-counter-' . bin2hex( random_bytes( 16 ) );
+		$worker = $this->start_worker( $salt, $mode );
+		try {
+			$result = $this->read_worker( $worker );
+			$this->finish_worker( $worker );
+			return json_decode( $result, true, 512, JSON_THROW_ON_ERROR );
+		} finally {
+			$this->terminate_workers( [ $worker ] );
+		}
+	}
+
+	private function require_shared_cache(): void {
+		if ( ! getenv( 'VIP_TEST_MEMCACHED_SERVER' ) || ! extension_loaded( 'memcached' ) || ! function_exists( 'proc_open' ) ) {
+			if ( getenv( 'VIP_TEST_REQUIRE_SHARED_CACHE' ) ) {
+				self::fail( 'Shared-cache CI profile requires VIP_TEST_MEMCACHED_SERVER, the memcached extension and proc_open.' );
+			}
+			self::markTestSkipped( 'Requires VIP_TEST_MEMCACHED_SERVER, the memcached extension and proc_open; see docs/testing.md.' );
+		}
+	}
+
+	private function terminate_workers( array $workers ): void {
+		foreach ( $workers as $worker ) {
+			if ( ! is_resource( $worker['process'] ) ) {
+				continue;
+			}
+
+			proc_terminate( $worker['process'] );
+			foreach ( $worker['pipes'] as $pipe ) {
+				if ( is_resource( $pipe ) ) {
+					fclose( $pipe );
 				}
 			}
+			proc_close( $worker['process'] );
 		}
 	}
 

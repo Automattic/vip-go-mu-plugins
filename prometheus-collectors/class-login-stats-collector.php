@@ -49,6 +49,16 @@ class Login_Stats_Collector implements CollectorInterface {
 
 		add_action( 'login_limit_exceeded', [ $this, 'login_limit_exceeded' ] );
 		add_action( 'password_reset_limit_exceeded', [ $this, 'password_reset_limit_exceeded' ] );
+		$fallback_counter = $registry->getOrRegisterCounter(
+			'security',
+			'password_reset_limit_legacy_fallback_total',
+			'Password reset requests using the legacy limiter because atomic counters are unsupported',
+			[ 'site_id' ]
+		);
+		add_action( 'vip_password_reset_limit_legacy_fallback', function () use ( $fallback_counter ) {
+			$fallback_counter->inc( [ $this->blog_id ] );
+		} );
+
 		add_action( 'wp_login', [ $this, 'wp_login' ] );
 		add_action( 'wp_login_failed', [ $this, 'wp_login_failed' ] );
 	}

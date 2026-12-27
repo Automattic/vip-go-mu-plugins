@@ -61,12 +61,13 @@ jobs:
       - name: Prepare source code
         uses: ./.github/actions/prepare-source
 
-      - name: Run shared-cache worker test
+      - name: Run shared-cache tests
         uses: ./.github/actions/run-wp-tests
         with:
           php: '8.3'
           extensions: memcached
-          test-filter: 'Test_Concurrency_Shared_Cache::test_two_workers_share_atomic_counter'
+          test-filter: 'Test_Concurrency_Shared_Cache|Test_Memcached_Atomic_Counters'
+          expected-test-count: '8'
         timeout-minutes: 15
 
   unit-tests:

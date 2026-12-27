@@ -29,6 +29,10 @@ inputs:
     description: Optional PHPUnit filter for a focused test profile.
     required: false
     default: ''
+  expected-test-count:
+    description: Number of unskipped tests required for a focused test profile.
+    required: false
+    default: '1'
   coverage:
     description: Whether to generate code coverage reports.
     required: false
@@ -206,11 +210,12 @@ runs:
               exit( 1 );
             }
             $cases = $report->getElementsByTagName( "testcase" );
-            if ( 1 !== $cases->length || 0 !== $cases->item( 0 )->getElementsByTagName( "skipped" )->length ) {
-              fwrite( STDERR, "Focused PHPUnit profile must execute exactly one unskipped test.\n" );
+            $expected = (int) $argv[2];
+            if ( $expected < 1 || $expected !== $cases->length || 0 !== $report->getElementsByTagName( "skipped" )->length ) {
+              fwrite( STDERR, "Focused PHPUnit profile must execute exactly {$expected} unskipped tests.\n" );
               exit( 1 );
             }
-          ' "${report}"
+          ' "${report}" "${EXPECTED_TEST_COUNT}"
         else
           "${PHPUNIT}" ${OPTIONS}
         fi
@@ -218,6 +223,7 @@ runs:
         PHPUNIT_VERSION: ${{ inputs.phpunit }}
         COVERAGE: ${{ steps.coverage.outputs.coverage }}
         TEST_FILTER: ${{ inputs.test-filter }}
+        EXPECTED_TEST_COUNT: ${{ inputs.expected-test-count }}
 
     - name: Upload coverage report
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

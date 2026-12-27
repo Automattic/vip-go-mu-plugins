@@ -384,21 +384,33 @@ function _vip_maybe_temporary_lock_account( $username, $cache_group, $count_ip =
 		 */
 		do_action( "{$event_type}_limit_exceeded", $username );
 
-		// Log which user was locked out, what type of lockout, the lockout duration, and the IP address
-		\Automattic\VIP\Logstash\log2logstash( array(
-			'severity' => 'warning',
-			'feature'  => "security_lockout_{$lock_reason}",
-			'message'  => sprintf( 'User locked out due to %s lockout. Username: %s, IP: %s, Interval: %d', $lock_reason, $username, $ip, $lock_interval ),
-			'extra'    => [
-				'uri'              => isset( $_SERVER['REQUEST_URI'] ) ? esc_url_raw( $_SERVER['REQUEST_URI'] ) : '',
-				'http_method'      => isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( $_SERVER['REQUEST_METHOD'] ) : '',
-				'username'         => vip_strict_sanitize_username( $username ),
-				'lockout_type'     => $lock_reason,
-				'lockout_duration' => $lock_interval,
-				'ip_address'       => $ip,
-			],
-		) );
+		_vip_log_auth_lockout( $lock_reason, $username, $ip, $lock_interval );
 	}
+}
+
+/**
+ * Log a confirmed authentication or password reset lockout.
+ *
+ * @internal
+ * @param string $lock_reason Quota that was locked.
+ * @param string $username Username of the request.
+ * @param string $ip IP address of the request.
+ * @param int    $lock_interval Lockout duration in seconds.
+ */
+function _vip_log_auth_lockout( $lock_reason, $username, $ip, $lock_interval ) {
+	\Automattic\VIP\Logstash\log2logstash( array(
+		'severity' => 'warning',
+		'feature'  => "security_lockout_{$lock_reason}",
+		'message'  => sprintf( 'User locked out due to %s lockout. Username: %s, IP: %s, Interval: %d', $lock_reason, $username, $ip, $lock_interval ),
+		'extra'    => [
+			'uri'              => isset( $_SERVER['REQUEST_URI'] ) ? esc_url_raw( $_SERVER['REQUEST_URI'] ) : '',
+			'http_method'      => isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( $_SERVER['REQUEST_METHOD'] ) : '',
+			'username'         => vip_strict_sanitize_username( $username ),
+			'lockout_type'     => $lock_reason,
+			'lockout_duration' => $lock_interval,
+			'ip_address'       => $ip,
+		],
+	) );
 }
 
 
@@ -621,6 +633,21 @@ function wpcom_vip_lost_password_limit( $errors, $user_data ) {
 		return $errors;
 	}
 
+	global $wp_object_cache;
+
+	if ( function_exists( '\Automattic\VIP\Security\is_atomic_password_reset_limit_enabled' ) && \Automattic\VIP\Security\is_atomic_password_reset_limit_enabled() ) {
+		if ( is_callable( [ $wp_object_cache, 'get_atomic_counter_prefix' ] ) && is_callable( [ $wp_object_cache, 'supports_atomic_counters' ] ) && $wp_object_cache->supports_atomic_counters( CACHE_GROUP_LOST_PASSWORD_LIMIT ) ) {
+			$result = _vip_admit_password_reset( $wp_object_cache, $username );
+			if ( is_wp_error( $result ) ) {
+				$errors->add( $result->get_error_code(), $result->get_error_message() );
+			}
+
+			return $errors;
+		}
+
+		do_action( 'vip_password_reset_limit_legacy_fallback' );
+	}
+
 	$is_login_limited = wpcom_vip_username_is_limited( $username, CACHE_GROUP_LOST_PASSWORD_LIMIT );
 
 	if ( is_wp_error( $is_login_limited ) ) {
@@ -633,6 +660,100 @@ function wpcom_vip_lost_password_limit( $errors, $user_data ) {
 	return $errors;
 }
 add_action( 'lostpassword_post', 'wpcom_vip_lost_password_limit', 10, 2 );
+
+/**
+ * Charge each applicable reset quota before core can send mail.
+ *
+ * @internal
+ * @param object $cache Object cache with status-aware atomic counters.
+ * @param string $username Username of the request.
+ * @return true|WP_Error
+ */
+function _vip_admit_password_reset( $cache, $username ) {
+	$group    = CACHE_GROUP_LOST_PASSWORD_LIMIT;
+	$keys     = _vip_login_cache_keys( $username );
+	$defaults = _vip_get_auth_count_limit_defaults();
+	$ip       = _vip_login_limit_ip();
+	$limited  = new WP_Error( ERROR_CODE_LOST_PASSWORD_LIMIT_EXCEEDED, __( 'You have exceeded the password reset limit.  Please wait a few minutes and try again.' ) );
+	$retry    = new WP_Error( 'vip_password_reset_limit_unavailable', __( 'Password reset is temporarily unavailable. Please try again in a few minutes.' ) );
+
+	$prefix = $cache->get_atomic_counter_prefix( $group );
+	if ( false === $prefix ) {
+		return $retry;
+	}
+
+	// Read the same locks as the legacy limiter, including across flag changes.
+	foreach ( $keys as $key ) {
+		$lock = $cache->get_with_status( CACHE_KEY_LOCK_PREFIX . $key, $group, $prefix );
+		if ( 'error' === $lock['status'] ) {
+			return $retry;
+		}
+		if ( 'found' === $lock['status'] && $lock['value'] ) {
+			return $limited;
+		}
+	}
+
+	$thresholds = [
+		'ip_username' => apply_filters( 'wpcom_vip_ip_username_password_reset_threshold', $defaults['ip_username_password_reset'], $ip, $username ),
+		'ip'          => apply_filters( 'wpcom_vip_ip_password_reset_threshold', $defaults['ip_password_reset'], $ip ),
+		'username'    => apply_filters( 'wpcom_vip_username_password_reset_threshold', $defaults['username_password_reset'], $username ),
+	];
+	if ( wpcom_vip_is_restricted_username( $username ) ) {
+		$thresholds['ip_username'] = 2;
+	}
+
+	// Keep legacy integer counters and their original expiry. Charges are not
+	// refunded if a later quota refuses the request: cache updates are per key.
+	$lock_selected = false;
+	foreach ( $thresholds as $type => $threshold ) {
+		$key    = $keys[ "{$type}_cache_key" ];
+		$window = (int) apply_filters( "vip_password_reset_{$type}_window", $defaults[ "{$type}_window" ], $username );
+		$count  = $cache->increment_or_add( $key, $group, $window, $prefix );
+		if ( false === $count ) {
+			return $retry;
+		}
+
+		// A lock can outlive its counter window and appear after the initial read.
+		// Check quotas for which this request will not attempt to publish a lock.
+		// Legacy locks do not identify their counter window. A concurrent lock
+		// can therefore deny a request even if its charge was within the limit.
+		if ( $count < $threshold || $lock_selected ) {
+			$lock = $cache->get_with_status( CACHE_KEY_LOCK_PREFIX . $key, $group, $prefix );
+			if ( 'error' === $lock['status'] ) {
+				return $retry;
+			}
+			if ( 'found' === $lock['status'] && $lock['value'] ) {
+				return $limited;
+			}
+		}
+
+		if ( ! $lock_selected && $count >= $threshold ) {
+			$lock_selected = true;
+			$lockout       = (int) apply_filters( "vip_password_reset_{$type}_lockout", $defaults[ "{$type}_lockout" ], $username );
+			$result        = $cache->add_with_status( CACHE_KEY_LOCK_PREFIX . $key, $group, true, $lockout, $prefix );
+			if ( 'error' === $result ) {
+				return $retry;
+			}
+			// A conflicting lock may belong to a previous counter window. Do not
+			// admit the request when the lock's window cannot be established.
+			if ( 'conflict' === $result ) {
+				return $limited;
+			}
+
+			do_action( 'password_reset_limit_exceeded', $username );
+			_vip_log_auth_lockout( $type, $username, $ip, $lockout );
+		}
+
+		// The exact threshold is the last permitted request, not the first denied.
+		// A higher-priority lock never exempts a later quota from this check.
+		if ( $count > $threshold ) {
+			return $limited;
+		}
+	}
+
+	// A flush during admission invalidates the charges. Do not retry in the new namespace.
+	return $prefix === $cache->get_atomic_counter_prefix( $group ) ? true : $retry;
+}
 
 function wpcom_vip_username_is_limited( $username, $cache_group ) {
 	$cache_keys = _vip_login_cache_keys( $username );

@@ -122,6 +122,98 @@ class WP_Object_Cache {
 	*/
 
 	/**
+	 * Whether this group can confirm persistent counter updates.
+	 */
+	public function supports_atomic_counters( string $group ): bool {
+		return $this->adapter instanceof Memcached_Adapter
+			&& is_callable( [ $this->adapter, 'get_with_status' ] )
+			&& is_callable( [ $this->adapter, 'add_with_status' ] )
+			&& is_callable( [ $this->adapter, 'increment_or_add' ] )
+			&& is_callable( [ $this->adapter, 'get_confirmed_flush_number' ] )
+			&& ! $this->is_non_persistent_group( $group );
+	}
+
+	/**
+	 * Resolve a persistent counter namespace without creating or repairing it.
+	 * Pass the returned prefix to each operation in a multi-key admission.
+	 */
+	public function get_atomic_counter_prefix( string $group ): string|false {
+		if ( ! $this->supports_atomic_counters( $group ) ) {
+			return false;
+		}
+
+		if ( $group === $this->flush_group || $group === $this->global_flush_group ) {
+			return '_:';
+		}
+
+		$namespace_group = false !== array_search( $group, $this->global_groups ) ? $this->global_flush_group : $this->flush_group;
+		$namespace_key   = $this->key( $this->flush_key, $namespace_group );
+		$number          = $this->adapter->get_confirmed_flush_number( $namespace_key );
+
+		return false === $number ? false : $number . ':';
+	}
+
+	/**
+	 * Read persistent state without consulting the request-local cache.
+	 *
+	 * @return array{status: 'found', value: mixed}|array{status: 'missing'|'error'}
+	 */
+	public function get_with_status( string $key, string $group, ?string $prefix = null ): array {
+		if ( ! $this->supports_atomic_counters( $group ) ) {
+			return [ 'status' => 'error' ];
+		}
+
+		$prefix ??= $this->get_atomic_counter_prefix( $group );
+		if ( false === $prefix ) {
+			return [ 'status' => 'error' ];
+		}
+
+		return $this->adapter->get_with_status( $this->format_key( $key, $group, $prefix ), $group );
+	}
+
+	/**
+	 * Add a persistent value only if absent.
+	 *
+	 * @return 'stored'|'conflict'|'error'
+	 */
+	public function add_with_status( string $key, string $group, mixed $data, int $expire, ?string $prefix = null ): string {
+		if ( ! $this->supports_atomic_counters( $group ) ) {
+			return 'error';
+		}
+
+		$prefix ??= $this->get_atomic_counter_prefix( $group );
+		if ( false === $prefix ) {
+			return 'error';
+		}
+
+		$key = $this->format_key( $key, $group, $prefix );
+		unset( $this->cache[ $key ] );
+
+		return $this->adapter->add_with_status( $key, $group, $data, $this->get_expiration( $expire ) );
+	}
+
+	/**
+	 * Increment a persistent counter, setting expiration only on creation.
+	 *
+	 * @return int|false The confirmed count, or false if the update could not be confirmed.
+	 */
+	public function increment_or_add( string $key, string $group, int $expire, ?string $prefix = null ): int|false {
+		if ( ! $this->supports_atomic_counters( $group ) ) {
+			return false;
+		}
+
+		$prefix ??= $this->get_atomic_counter_prefix( $group );
+		if ( false === $prefix ) {
+			return false;
+		}
+
+		$key = $this->format_key( $key, $group, $prefix );
+		unset( $this->cache[ $key ] );
+
+		return $this->adapter->increment_or_add( $key, $group, $this->get_expiration( $expire ) );
+	}
+
+	/**
 	 * Adds data to the cache if it doesn't already exist.
 	 *
 	 * @param int|string $key    What to call the contents in the cache.
@@ -944,10 +1036,14 @@ class WP_Object_Cache {
 			$group = 'default';
 		}
 
+		return $this->format_key( $key, $group, $this->flush_prefix( $group ) );
+	}
+
+	private function format_key( $key, $group, string $flush_prefix ): string {
 		$result = sprintf(
 			'%s%s%s:%s:%s',
 			$this->key_salt,
-			$this->flush_prefix( $group ),
+			$flush_prefix,
 			array_search( $group, $this->global_groups ) !== false ? $this->global_prefix : $this->blog_prefix,
 			$group,
 			$key
