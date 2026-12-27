@@ -98,31 +98,7 @@ function worker_barrier( string $phase ): void {
 
 // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
 $wp_object_cache = new Barrier_Object_Cache();
-if ( in_array( $argv[3], [ 'atomic-counter', 'global-reset-counter' ], true ) ) {
-	$group = 'atomic-counter-test';
-	if ( 'global-reset-counter' === $argv[3] ) {
-		$group = 'vip_lost_password_limit';
-		wp_cache_add_global_groups( [ $group ] );
-	}
-
-	$key    = 'counter';
-	$added  = wp_cache_add( $key, 7, $group, 60 );
-	$prefix = $wp_object_cache->get_atomic_counter_prefix( $group );
-	$read   = false === $prefix ? null : $wp_object_cache->get_with_status( $key, $group, $prefix );
-	$count  = false === $prefix ? null : $wp_object_cache->increment_or_add( $key, $group, 60, $prefix );
-	$value  = wp_cache_get( $key, $group );
-	wp_cache_delete( $key, $group );
-	fwrite( STDOUT, json_encode( [ $added, $read, $count, $value ] ) . "\n" );
-} elseif ( 'missing-namespace' === $argv[3] ) {
-	$group = 'atomic-counter-test';
-	$key   = 'counter';
-	$read  = $wp_object_cache->get_with_status( $key, $group );
-	$add   = $wp_object_cache->add_with_status( $key, $group, 1, 60 );
-	$count = $wp_object_cache->increment_or_add( $key, $group, 60 );
-	$found = false;
-	wp_cache_get( $wp_object_cache->flush_key, $wp_object_cache->flush_group, true, $found );
-	fwrite( STDOUT, json_encode( [ $read, $add, $count, $found ] ) . "\n" );
-} elseif ( 'increment' !== $argv[3] ) {
+if ( 'increment' !== $argv[3] ) {
 	if ( 'seed' === $argv[3] ) {
 		wp_cache_add( Object_Cache_Backend::KEY_NAME, 0, Object_Cache_Backend::GROUP_NAME, 60 );
 	}

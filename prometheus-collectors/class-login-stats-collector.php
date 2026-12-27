@@ -52,11 +52,21 @@ class Login_Stats_Collector implements CollectorInterface {
 		$fallback_counter = $registry->getOrRegisterCounter(
 			'security',
 			'password_reset_limit_legacy_fallback_total',
-			'Password reset requests using the legacy limiter because atomic counters are unsupported',
+			'Password reset requests using the legacy limiter because no external object cache is active',
 			[ 'site_id' ]
 		);
 		add_action( 'vip_password_reset_limit_legacy_fallback', function () use ( $fallback_counter ) {
 			$fallback_counter->inc( [ $this->blog_id ] );
+		} );
+
+		$unavailable_counter = $registry->getOrRegisterCounter(
+			'security',
+			'password_reset_limit_unavailable_total',
+			'Password reset requests deferred because a rate limiter cache operation could not be confirmed',
+			[ 'site_id' ]
+		);
+		add_action( 'vip_password_reset_limit_unavailable', function () use ( $unavailable_counter ) {
+			$unavailable_counter->inc( [ $this->blog_id ] );
 		} );
 
 		add_action( 'wp_login', [ $this, 'wp_login' ] );

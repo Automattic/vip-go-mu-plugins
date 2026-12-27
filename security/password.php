@@ -16,8 +16,12 @@ use WP_REST_Users_Controller;
  * scope before rollback. Workers with the flag off share state but do not
  * enforce atomic admission.
  *
- * If the cache namespace cannot be confirmed, reset requests receive a
- * temporary error rather than falling back to the legacy limiter.
+ * Enable only with a persistent cache that atomically increments shared reset
+ * counters and returns the updated value. Without an external object cache,
+ * requests still use the legacy limiter. An unconfirmed increment or lock
+ * write returns a temporary error rather than falling back. The public cache
+ * API cannot distinguish a lock-read miss from a backend error. Flushing or
+ * evicting limiter keys can reset the corresponding budget.
  *
  * @internal
  */
