@@ -615,6 +615,21 @@ function wpcom_set_status_header_on_xmlrpc_failed_login_requests( $error ) {
 add_action( 'xmlrpc_login_error', 'wpcom_set_status_header_on_xmlrpc_failed_login_requests' );
 
 /**
+ * Rate-limit password reset requests.
+ *
+ * Enable VIP_ATOMIC_PASSWORD_RESET_LIMIT only after every reset-serving worker
+ * sharing the global cache namespace supports atomic admission. Coordinate
+ * activation across all sites and workers sharing that namespace, and disable
+ * it across the same scope before rollback. Workers with the flag off share
+ * state but do not enforce atomic admission.
+ *
+ * Enable only with a persistent cache that atomically increments shared reset
+ * counters and returns the updated value. Without an external object cache,
+ * requests still use the legacy limiter. An unconfirmed increment or lock
+ * write returns a temporary error rather than falling back. The public cache
+ * API cannot distinguish a lock-read miss from a backend error. Flushing or
+ * evicting limiter keys can reset the corresponding budget.
+ *
  * @param WP_Error $errors
  * @param WP_User|false $user_data
  */
@@ -633,7 +648,7 @@ function wpcom_vip_lost_password_limit( $errors, $user_data ) {
 		return $errors;
 	}
 
-	if ( function_exists( '\Automattic\VIP\Security\is_atomic_password_reset_limit_enabled' ) && \Automattic\VIP\Security\is_atomic_password_reset_limit_enabled() ) {
+	if ( defined( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT' ) && VIP_ATOMIC_PASSWORD_RESET_LIMIT ) {
 		if ( wp_using_ext_object_cache() ) {
 			$result = _vip_admit_password_reset( $username );
 			if ( is_wp_error( $result ) ) {

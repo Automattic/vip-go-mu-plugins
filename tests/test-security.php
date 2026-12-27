@@ -300,6 +300,10 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$this->assertSame( 'lost_password_limit_exceeded', $result->get_error_code() );
 	}
 
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
 	public function test_atomic_password_reset_returns_temporary_error_on_unconfirmed_charge() {
 		global $wp_object_cache;
 
@@ -311,7 +315,7 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$wp_object_cache             = $cache;
 
 		$used_external_cache = wp_using_ext_object_cache( true );
-		Constant_Mocker::define( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT', true );
+		define( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT', true );
 		try {
 			$before = did_action( 'vip_password_reset_limit_unavailable' );
 			$_POST  = [ 'user_login' => $this->test_username ];
@@ -323,12 +327,15 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 			$this->assertSame( 1, wp_cache_get( $keys['ip_username_cache_key'], $group ) );
 			$this->assertFalse( wp_cache_get( $keys['username_cache_key'], $group ) );
 		} finally {
-			Constant_Mocker::undefine( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT' );
 			wp_using_ext_object_cache( $used_external_cache );
 			$wp_object_cache = $original_cache;
 		}
 	}
 
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
 	public function test_atomic_password_reset_falls_back_on_an_unsupported_cache() {
 		global $wp_object_cache;
 
@@ -339,7 +346,7 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$wp_object_cache     = new VIP_Auth_TTL_Test_Cache();
 		$used_external_cache = wp_using_ext_object_cache( false );
 
-		Constant_Mocker::define( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT', true );
+		define( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT', true );
 		try {
 			$errors           = new WP_Error();
 			$user             = new WP_User();
@@ -350,7 +357,6 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 			$this->assertSame( $before + 1, did_action( 'vip_password_reset_limit_legacy_fallback' ) );
 			$this->assertSame( 1, wp_cache_get( $keys['ip_cache_key'], $group ) );
 		} finally {
-			Constant_Mocker::undefine( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT' );
 			wp_using_ext_object_cache( $used_external_cache );
 			$wp_object_cache = $original_cache;
 		}

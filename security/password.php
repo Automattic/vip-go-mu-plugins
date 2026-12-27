@@ -7,28 +7,6 @@ use WP_Error;
 use WP_REST_Request;
 use WP_REST_Users_Controller;
 
-/**
- * Whether the site has enabled atomic password-reset admission.
- *
- * Enable only after every reset-serving worker sharing the global cache
- * namespace supports atomic admission. Coordinate flag activation across all
- * sites and workers sharing that namespace, and disable it across the same
- * scope before rollback. Workers with the flag off share state but do not
- * enforce atomic admission.
- *
- * Enable only with a persistent cache that atomically increments shared reset
- * counters and returns the updated value. Without an external object cache,
- * requests still use the legacy limiter. An unconfirmed increment or lock
- * write returns a temporary error rather than falling back. The public cache
- * API cannot distinguish a lock-read miss from a backend error. Flushing or
- * evicting limiter keys can reset the corresponding budget.
- *
- * @internal
- */
-function is_atomic_password_reset_limit_enabled(): bool {
-	return defined( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT' ) && constant( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT' );
-}
-
 add_action( 'user_profile_update_errors', __NAMESPACE__ . '\validate_current_password', 1, 3 );
 
 /**
