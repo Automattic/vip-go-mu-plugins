@@ -617,14 +617,10 @@ add_action( 'xmlrpc_login_error', 'wpcom_set_status_header_on_xmlrpc_failed_logi
 /**
  * Rate-limit password reset requests.
  *
- * Enable VIP_ATOMIC_PASSWORD_RESET_LIMIT only after every reset-serving worker
- * sharing the global cache namespace supports atomic admission. Coordinate
- * activation across all sites and workers sharing that namespace, and disable
- * it across the same scope before rollback. Workers with the flag off share
- * state but do not enforce atomic admission.
- *
- * Enable only with a persistent cache that atomically increments shared reset
- * counters and returns the updated value. Without an external object cache,
+ * Atomic admission requires a persistent cache that atomically increments
+ * shared reset counters and returns the updated value. During rolling deploys
+ * or rollbacks, older workers share the counters but still use legacy admission.
+ * Without an external object cache,
  * requests still use the legacy limiter. An unconfirmed increment or lock
  * write returns a temporary error rather than falling back. The public cache
  * API cannot distinguish a lock-read miss from a backend error. Flushing or
@@ -648,22 +644,20 @@ function wpcom_vip_lost_password_limit( $errors, $user_data ) {
 		return $errors;
 	}
 
-	if ( defined( 'VIP_ATOMIC_PASSWORD_RESET_LIMIT' ) && VIP_ATOMIC_PASSWORD_RESET_LIMIT ) {
-		if ( wp_using_ext_object_cache() ) {
-			$result = _vip_admit_password_reset( $username );
-			if ( is_wp_error( $result ) ) {
-				if ( 'vip_password_reset_limit_unavailable' === $result->get_error_code() ) {
-					do_action( 'vip_password_reset_limit_unavailable' );
-				}
-
-				$errors->add( $result->get_error_code(), $result->get_error_message() );
+	if ( wp_using_ext_object_cache() ) {
+		$result = _vip_admit_password_reset( $username );
+		if ( is_wp_error( $result ) ) {
+			if ( 'vip_password_reset_limit_unavailable' === $result->get_error_code() ) {
+				do_action( 'vip_password_reset_limit_unavailable' );
 			}
 
-			return $errors;
+			$errors->add( $result->get_error_code(), $result->get_error_message() );
 		}
 
-		do_action( 'vip_password_reset_limit_legacy_fallback' );
+		return $errors;
 	}
+
+	do_action( 'vip_password_reset_limit_legacy_fallback' );
 
 	$is_login_limited = wpcom_vip_username_is_limited( $username, CACHE_GROUP_LOST_PASSWORD_LIMIT );
 
