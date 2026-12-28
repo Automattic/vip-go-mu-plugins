@@ -479,8 +479,8 @@ add_action( 'wp_login_failed', 'wpcom_vip_login_limiter', 10, 2 );
 function wpcom_vip_login_limiter_on_success( $username ) {
 	$cache_keys = _vip_login_cache_keys( $username );
 
+	// Keep the shared IP count unchanged: a successful login does not clear failures for other accounts.
 	wp_cache_decr( $cache_keys['ip_username_cache_key'], 1, CACHE_GROUP_LOGIN_LIMIT );
-	wp_cache_decr( $cache_keys['ip_cache_key'], 1, CACHE_GROUP_LOGIN_LIMIT );
 }
 add_action( 'wp_login', 'wpcom_vip_login_limiter_on_success' );
 

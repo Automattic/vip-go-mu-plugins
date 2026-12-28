@@ -696,7 +696,7 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$this->assertSame( 1, $ip_username_count );
 	}
 
-	public function test__wpcom_vip_login_limiter_on_success__decrease_count() {
+	public function test__wpcom_vip_login_limiter_on_success__decreases_only_ip_username_count() {
 		$original_count  = 5;
 		$decreased_count = $original_count - 1;
 		$cache_keys      = $this->cache_keys();
@@ -710,7 +710,7 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$this->assertSame( $original_count, $username_count ); // username is NOT decreased
 
 		$ip_count = wp_cache_get( $cache_keys['ip_cache_key'], CACHE_GROUP_LOGIN_LIMIT );
-		$this->assertSame( $decreased_count, $ip_count );
+		$this->assertSame( $original_count, $ip_count );
 
 		$ip_username_count = wp_cache_get( $cache_keys['ip_username_cache_key'], CACHE_GROUP_LOGIN_LIMIT );
 		$this->assertSame( $decreased_count, $ip_username_count );
