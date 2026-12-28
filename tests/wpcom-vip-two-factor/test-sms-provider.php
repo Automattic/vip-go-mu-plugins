@@ -282,6 +282,33 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 		$this->assertFalse( $strategy->verify_code( '22334455' ), 'A code expires at 600 seconds' );
 	}
 
+	public function data_sms_api_issuer_clock_skew(): array {
+		return [
+			'at the tolerance'     => [ 1_700_000_030, true ],
+			'beyond the tolerance' => [ 1_700_000_031, false ],
+		];
+	}
+
+	/**
+	 * @dataProvider data_sms_api_issuer_clock_skew
+	 */
+	public function test_twilio_sms_api_limits_issuer_clock_skew( int $issued_at, bool $expected_valid ): void {
+		$user     = $this->setup_user_with_phone( '+1234567890' );
+		$strategy = new class( $user->ID, '+1234567890' ) extends Two_Factor_Twilio_SMS_API {
+			protected function current_timestamp(): int {
+				return 1_700_000_000;
+			}
+		};
+		$key      = Two_Factor_Twilio_SMS_API::TOKEN_META_KEY;
+		$hash     = wp_hash( '+1234567890:22334455' );
+		$token    = $issued_at . ':12345678-1234-4abc-8def-123456789abc:' . $hash;
+		update_user_meta( $user->ID, $key, $token );
+
+		$this->assertSame( $expected_valid, $strategy->has_pending_metadata() );
+		$this->assertSame( $expected_valid, $strategy->verify_code( '22334455' ) );
+		$this->assertFalse( metadata_exists( 'user', $user->ID, $key ) );
+	}
+
 	public function test_twilio_sms_api_does_not_consume_a_token_replaced_during_verification(): void {
 		global $wpdb;
 

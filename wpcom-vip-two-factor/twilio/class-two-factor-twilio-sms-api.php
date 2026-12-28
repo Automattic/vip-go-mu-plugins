@@ -11,9 +11,13 @@ if ( file_exists( __DIR__ . '/interface-two-factor-twilio-sms.php' ) ) {
  */
 class Two_Factor_Twilio_SMS_API implements Two_Factor_Twilio_SMS {
 
+	// Stored as Unix timestamp:UUIDv4:hash. Legacy bare hashes are rejected because their age is unknown.
 	const TOKEN_META_KEY = '_two_factor_sms_token';
 
 	private const TOKEN_LIFETIME = 10 * MINUTE_IN_SECONDS;
+
+	// The verifier's clock may lag behind the issuer's during a login.
+	private const TOKEN_CLOCK_SKEW = 30;
 
 	private int $user_id;
 	private string $phone;
@@ -103,7 +107,7 @@ class Two_Factor_Twilio_SMS_API implements Two_Factor_Twilio_SMS {
 		}
 
 		$age = $this->current_timestamp() - (int) $timestamp;
-		if ( $age < 0 || $age >= self::TOKEN_LIFETIME ) {
+		if ( $age < -self::TOKEN_CLOCK_SKEW || $age >= self::TOKEN_LIFETIME ) {
 			return null;
 		}
 
