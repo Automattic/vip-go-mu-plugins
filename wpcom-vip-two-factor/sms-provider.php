@@ -66,18 +66,49 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	}
 
 	/**
+	 * Counts a code about to be sent, and returns whether that goes over a limit.
+	 *
+	 * @param WP_User $user User the code is for.
+	 */
+	private function is_send_limited( WP_User $user ): bool {
+		// Cache key => codes allowed, seconds they are counted for.
+		$limits = [ "sms_user:{$user->ID}" => [ 5, 10 * MINUTE_IN_SECONDS ] ];
+
+		// Codes for verified numbers don't count towards the shared limits, so using those up can't block other users' logins.
+		if ( ! $this->is_available_for_user( $user ) ) {
+			$phone = preg_replace( '/\D/', '', get_user_meta( $user->ID, self::PHONE_META_KEY, true ) );
+
+			$limits[ "sms_number:$phone" ] = [ 5, HOUR_IN_SECONDS ];
+			$limits['sms_site']            = [ 45, HOUR_IN_SECONDS ];
+		}
+
+		// Stops at the first limit reached, so one user's blocked requests don't use up the site's limit.
+		foreach ( $limits as $key => [ $limit, $window ] ) {
+			wp_cache_add( $key, 0, CACHE_GROUP_LOGIN_LIMIT, $window ); // phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined
+			if ( wp_cache_incr( $key, 1, CACHE_GROUP_LOGIN_LIMIT ) > $limit ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * Generate and send the user token.
 	 *
 	 * @param WP_User $user WP_User object of the logged-in user.
 	 */
 	public function generate_and_send_token( $user ) {
-		$strategy = $this->get_sms_strategy( $user->ID );
-		$result   = $strategy->send_code( $this->get_code() );
-
-		if ( is_wp_error( $result ) ) {
+		// Over the limit, the last code sent stays valid.
+		if ( ! $this->is_send_limited( $user ) ) {
+			$strategy = $this->get_sms_strategy( $user->ID );
+			if ( ! is_wp_error( $strategy->send_code( $this->get_code() ) ) ) {
+				return;
+			}
 			$strategy->cleanup_verification_data();
-			return new WP_Error( 'verification_failed', __( 'Failed to send verification code.', 'two-factor' ) );
 		}
+
+		return new WP_Error( 'verification_failed', __( 'Failed to send verification code.', 'two-factor' ) );
 	}
 
 	/**
