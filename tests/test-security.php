@@ -218,12 +218,14 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 		$wp_object_cache    = $cache;
 
 		try {
-			// Legacy workers can leave live counters behind when the flag is enabled.
+			// Legacy workers can leave live counters behind during a rolling deploy.
 			wp_cache_add( $pair_key, 2, $group, 60 );
 			wp_cache_add( $ip_key, 2, $group, 60 );
 			$cache->now = 30;
+			$before     = did_action( 'password_reset_limit_exceeded' );
 
 			$this->assertTrue( $this->admit_password_reset_with_cache( $cache ) );
+			$this->assertSame( $before + 1, did_action( 'password_reset_limit_exceeded' ) );
 			$this->assertSame( 3, wp_cache_get( $pair_key, $group ) );
 			$this->assertSame( 3, wp_cache_get( $ip_key, $group ) );
 			$this->assertTrue( wp_cache_get( CACHE_KEY_LOCK_PREFIX . $pair_key, $group ) );
@@ -321,6 +323,33 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 			$this->assertSame( $before + 1, did_action( 'vip_password_reset_limit_unavailable' ) );
 			$this->assertSame( 1, wp_cache_get( $keys['ip_username_cache_key'], $group ) );
 			$this->assertFalse( wp_cache_get( $keys['username_cache_key'], $group ) );
+		} finally {
+			wp_using_ext_object_cache( $used_external_cache );
+			$wp_object_cache = $original_cache;
+		}
+	}
+
+	public function test_atomic_password_reset_returns_temporary_error_when_lock_write_is_unconfirmed() {
+		global $wp_object_cache;
+
+		$original_cache        = $wp_object_cache;
+		$cache                 = new VIP_Auth_TTL_Test_Cache();
+		$group                 = CACHE_GROUP_LOST_PASSWORD_LIMIT;
+		$keys                  = _vip_login_cache_keys( $this->test_username );
+		$pair_key              = $keys['ip_username_cache_key'];
+		$cache->failed_add_key = CACHE_KEY_LOCK_PREFIX . $pair_key;
+		$wp_object_cache       = $cache;
+		$used_external_cache   = wp_using_ext_object_cache( true );
+
+		try {
+			$this->assertTrue( wp_cache_add( $pair_key, 2, $group, 60 ) );
+			$before = did_action( 'vip_password_reset_limit_unavailable' );
+			$_POST  = [ 'user_login' => $this->test_username ];
+			$errors = new WP_Error();
+			do_action( 'lostpassword_post', $errors, false );
+
+			$this->assertSame( 'vip_password_reset_limit_unavailable', $errors->get_error_code() );
+			$this->assertSame( $before + 1, did_action( 'vip_password_reset_limit_unavailable' ) );
 		} finally {
 			wp_using_ext_object_cache( $used_external_cache );
 			$wp_object_cache = $original_cache;

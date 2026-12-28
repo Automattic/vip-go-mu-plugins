@@ -620,11 +620,11 @@ add_action( 'xmlrpc_login_error', 'wpcom_set_status_header_on_xmlrpc_failed_logi
  * Atomic admission requires a persistent cache that atomically increments
  * shared reset counters and returns the updated value. During rolling deploys
  * or rollbacks, older workers share the counters but still use legacy admission.
- * Without an external object cache,
- * requests still use the legacy limiter. An unconfirmed increment or lock
- * write returns a temporary error rather than falling back. The public cache
- * API cannot distinguish a lock-read miss from a backend error. Flushing or
- * evicting limiter keys can reset the corresponding budget.
+ * Without an external object cache, requests still use the legacy limiter.
+ * An unconfirmed increment or lock write returns a temporary error rather
+ * than falling back. The public cache API cannot distinguish a lock-read miss
+ * from a backend error. Flushing or evicting limiter keys can reset the
+ * corresponding budget.
  *
  * @param WP_Error $errors
  * @param WP_User|false $user_data
