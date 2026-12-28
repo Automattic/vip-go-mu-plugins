@@ -545,10 +545,80 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $path ) );
 
 		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'late-video.mp4' ] );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, get_companion_index_key( $path ) ) );
 		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_DENIED, check_file_visibility( false, $path ) );
 
 		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'replacement-video.mp4' ] );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, get_companion_index_key( $path ) ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, get_companion_index_key( '2021/01/replacement-video.mp4' ) ) );
 		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $path ) );
+	}
+
+	public function test__companion_index__retains_effective_path_after_deleting_duplicate_metadata() {
+		$attachment_id = $this->create_attachment( '2021/01/duplicate.gif' );
+		$metadata      = [ 'animated_video' => 'duplicate.mp4' ];
+		$index_key     = get_companion_index_key( '2021/01/duplicate.mp4' );
+
+		wp_update_attachment_metadata( $attachment_id, $metadata );
+		$duplicate_id = add_post_meta( $attachment_id, '_wp_attachment_metadata', $metadata );
+		$this->assertTrue( delete_metadata_by_mid( 'post', $duplicate_id ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $index_key ) );
+
+		$this->assertTrue( delete_post_meta( $attachment_id, '_wp_attachment_metadata' ) );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, $index_key ) );
+	}
+
+	public function test__get_attachment_file_paths__normalizes_legacy_companion_basename_without_indexing_it() {
+		$attachment_id = $this->create_attachment( '2021/01/legacy.gif' );
+		$path          = '2021/01/legacy-poster.jpg';
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video_poster' => 'old-directory/legacy-poster.jpg' ] );
+
+		$this->assertSame( [ '2021/01/legacy.gif', $path ], get_attachment_file_paths( $attachment_id ) );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, get_companion_index_key( $path ) ) );
+	}
+
+	public function test__get_attachment_id_from_file_path__prefers_oldest_companion_claim_even_if_unindexed() {
+		$oldest_id = $this->create_attachment( '2021/01/first.gif' );
+		$newest_id = $this->create_attachment( '2021/01/second.gif' );
+		$metadata  = [ 'animated_video' => 'shared.mp4' ];
+		$path      = '2021/01/shared.mp4';
+		$index_key = get_companion_index_key( $path );
+
+		wp_update_attachment_metadata( $oldest_id, $metadata );
+		delete_post_meta( $oldest_id, $index_key );
+		wp_update_attachment_metadata( $newest_id, $metadata );
+		$this->assertTrue( metadata_exists( 'post', $newest_id, $index_key ) );
+
+		$this->assertSame( $oldest_id, get_attachment_id_from_file_path( $path ) );
+	}
+
+	public function test__get_attachment_id_from_file_path__indexes_legacy_companion_on_lookup() {
+		$attachment_id = $this->create_attachment( '2021/01/legacy-animation.gif' );
+		$path          = '2021/01/legacy-companion.mp4';
+		$index_key     = get_companion_index_key( $path );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'legacy-companion.mp4' ] );
+		// Model a pre-index upload without disabling metadata hooks for the rest of the test.
+		delete_post_meta( $attachment_id, $index_key );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, $index_key ) );
+
+		$this->assertSame( $attachment_id, get_attachment_id_from_file_path( $path ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $index_key ) );
+	}
+
+	public function test__attachment_path_lookup__exact_companion_precedes_case_variant_main_file() {
+		$attachment_id = $this->create_attachment( '2021/01/case-animation.gif' );
+		$variant_path  = '2021/01/Case-Poster.jpg';
+		$variant_id    = $this->create_attachment( $variant_path );
+		$path          = '2021/01/case-poster.jpg';
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video_poster' => 'case-poster.jpg' ] );
+
+		$this->assertSame( $attachment_id, get_attachment_id_from_image_path( $path ) );
+		$this->assertSame( $attachment_id, get_attachment_id_from_file_path( $path ) );
+		$this->assertSame( $variant_id, (int) get_attachment_id_from_image_path( $variant_path ) );
+		$this->assertSame( $variant_id, (int) get_attachment_id_from_file_path( $variant_path ) );
 	}
 
 	public function test__check_file_visibility__derived_file_added_after_cached_lookup() {
