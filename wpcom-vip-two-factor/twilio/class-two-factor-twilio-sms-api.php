@@ -13,6 +13,8 @@ class Two_Factor_Twilio_SMS_API implements Two_Factor_Twilio_SMS {
 
 	const TOKEN_META_KEY = '_two_factor_sms_token';
 
+	private const TOKEN_LIFETIME = 10 * MINUTE_IN_SECONDS;
+
 	private int $user_id;
 	private string $phone;
 
@@ -30,7 +32,9 @@ class Two_Factor_Twilio_SMS_API implements Two_Factor_Twilio_SMS {
 	public function send_code( string $code ): bool|WP_Error {
 		require_once WPVIP_MU_PLUGIN_DIR . '/lib/sms.php';
 
-		update_user_meta( $this->user_id, self::TOKEN_META_KEY, $this->hash_code( $code ) );
+		// Keep the metadata a string so older instances reject it without a type error during rollout.
+		$token = $this->current_timestamp() . ':' . wp_generate_uuid4() . ':' . $this->hash_code( $code );
+		update_user_meta( $this->user_id, self::TOKEN_META_KEY, $token );
 
 		$message = $this->format_sms_message( $code );
 
@@ -65,13 +69,72 @@ class Two_Factor_Twilio_SMS_API implements Two_Factor_Twilio_SMS {
 	 * @return bool True if the code is valid, false otherwise.
 	 */
 	public function verify_code( string $code ): bool {
-		$hashed_token = get_user_meta( $this->user_id, self::TOKEN_META_KEY, true );
-		$correct      = $this->hash_code( $code );
-		if ( ! hash_equals( $hashed_token, $correct ) ) {
+		$token = get_user_meta( $this->user_id, self::TOKEN_META_KEY, true );
+		if ( ! is_string( $token ) || '' === $token ) {
 			return false;
 		}
-		$this->cleanup_verification_data();
-		return true;
+
+		$hashed_token = $this->get_fresh_token_hash( $token );
+		if ( null === $hashed_token ) {
+			$this->invalidate_token( $token );
+			return false;
+		}
+
+		if ( ! hash_equals( $hashed_token, $this->hash_code( $code ) ) ) {
+			return false;
+		}
+
+		return $this->invalidate_token( $token );
+	}
+
+	private function get_fresh_token_hash( mixed $token ): ?string {
+		if ( ! is_string( $token ) ) {
+			return null;
+		}
+
+		$parts = explode( ':', $token, 3 );
+		if ( count( $parts ) !== 3 ) {
+			return null;
+		}
+
+		[ $timestamp, $issuance_id, $hash ] = $parts;
+		if ( ! ctype_digit( $timestamp ) || ! wp_is_uuid( $issuance_id, 4 ) || '' === $hash ) {
+			return null;
+		}
+
+		$age = $this->current_timestamp() - (int) $timestamp;
+		if ( $age < 0 || $age >= self::TOKEN_LIFETIME ) {
+			return null;
+		}
+
+		return $hash;
+	}
+
+	protected function current_timestamp(): int {
+		return time();
+	}
+
+	private function invalidate_token( string $token ): bool {
+		global $wpdb;
+
+		// Match the token in the DELETE itself. delete_user_meta() looks up row IDs
+		// separately, so it can delete a replacement written to the same row.
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery -- Atomic compare-and-delete; invalidate the metadata cache below.
+		$deleted = $wpdb->query( $wpdb->prepare(
+			"DELETE FROM $wpdb->usermeta WHERE user_id = %d AND meta_key = %s AND BINARY meta_value = %s",
+			$this->user_id,
+			self::TOKEN_META_KEY,
+			$token
+		) );
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery
+
+		if ( false === $deleted ) {
+			return false;
+		}
+
+		// Zero matches can mean this process read a stale cached token.
+		wp_cache_delete( $this->user_id, 'user_meta' );
+		return $deleted > 0;
 	}
 
 	/**
@@ -92,6 +155,7 @@ class Two_Factor_Twilio_SMS_API implements Two_Factor_Twilio_SMS {
 	 * Check if there is any pending metadata.
 	 */
 	public function has_pending_metadata(): bool {
-		return ! empty( get_user_meta( $this->user_id, self::TOKEN_META_KEY, true ) );
+		$token = get_user_meta( $this->user_id, self::TOKEN_META_KEY, true );
+		return null !== $this->get_fresh_token_hash( $token );
 	}
 }
