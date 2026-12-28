@@ -79,7 +79,7 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 			$phone = preg_replace( '/\D/', '', get_user_meta( $user->ID, self::PHONE_META_KEY, true ) );
 
 			$limits[ "sms_number:$phone" ] = [ 5, HOUR_IN_SECONDS ];
-			$limits['sms_site']            = [ 30, HOUR_IN_SECONDS ];
+			$limits['sms_site']            = [ 45, HOUR_IN_SECONDS ];
 		}
 
 		// Stops at the first limit reached, so one user's blocked requests don't use up the site's limit.
