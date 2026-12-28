@@ -200,6 +200,22 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 		$this->assertFalse( $strategy->has_pending_metadata() );
 	}
 
+	public function test_send_limit_refuses_codes_without_using_up_the_shared_limits(): void {
+		$user = $this->setup_user_with_phone( '+1234567890' );
+		update_user_meta( $user->ID, Two_Factor_SMS::SMS_CONFIGURED_META_KEY, '0' );
+
+		// Five codes are allowed per user, and the next one is refused.
+		foreach ( [ 1, 2, 3, 4, 5, 5 ] as $expected_sent ) {
+			$this->add_http_response_mock( self::SMS_API_URL, http_response( 201, wp_json_encode( [ 'status' => 'queued' ] ) ) );
+			$result = Two_Factor_SMS::get_instance()->generate_and_send_token( $user );
+			$this->assertCount( $expected_sent, $this->http_requests );
+		}
+
+		$this->assertWPError( $result );
+		$this->assertSame( 5, wp_cache_get( 'sms_number:1234567890', CACHE_GROUP_LOGIN_LIMIT ) );
+		$this->assertSame( 5, wp_cache_get( 'sms_site', CACHE_GROUP_LOGIN_LIMIT ) );
+	}
+
 	public function data_authentication_page_send_result(): array {
 		return [
 			'code sent'     => [ http_response( 201, wp_json_encode( [ 'status' => 'queued' ] ) ), 'A verification code has been sent' ],

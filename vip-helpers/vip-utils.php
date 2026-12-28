@@ -1628,7 +1628,7 @@ function vip_is_jetpack_request() {
 }
 
 /**
- * Counts an event for a rate limit, and returns the total since the first one in the window. Returns 0 if the cache is down.
+ * Counts an event for a rate limit, and returns the total since the first one in the window. Returns 0 if it could not be counted.
  *
  * @internal
  *
