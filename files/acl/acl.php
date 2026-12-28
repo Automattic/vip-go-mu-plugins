@@ -163,12 +163,11 @@ function keep_deleted_post_files_restricted( $post_id, $post ) {
  * it's loaded at `muplugins_loaded` to tell if they restrict unpublished files.
  *
  * @param int|int[] $meta_id  Meta ID, or IDs when deleted.
- * @param int       $post_id  Post ID, or 0 when deleted from every post.
+ * @param int       $post_id  Post ID.
  * @param string    $meta_key Meta key.
  */
 function clear_path_cache( $meta_id, $post_id, $meta_key ) {
-	// The post ID is 0 when a key is deleted from every post at once, e.g. by delete_post_meta_by_key().
-	// Skip those: there can be too many attachments to purge in a request, and cached lookups expire shortly.
+	// The post ID is 0 when a key is deleted from every post at once.
 	if ( ! $post_id || ! in_array( $meta_key, FILE_META_KEYS, true ) ) {
 		return;
 	}
