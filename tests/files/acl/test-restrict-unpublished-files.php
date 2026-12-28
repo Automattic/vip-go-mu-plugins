@@ -607,6 +607,102 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 		$this->assertTrue( metadata_exists( 'post', $attachment_id, $index_key ) );
 	}
 
+	public function test__companion_lookup__indexes_the_directory_once_for_distinct_paths() {
+		$first_id    = $this->create_attachment( 'directory-index/first.gif' );
+		$second_id   = $this->create_attachment( 'directory-index/second.gif' );
+		$first_path  = 'directory-index/first-video.mp4';
+		$second_path = 'directory-index/second-video.mp4';
+		$second_key  = get_companion_index_key( $second_path );
+
+		wp_update_attachment_metadata( $first_id, [ 'animated_video' => 'first-video.mp4' ] );
+		wp_update_attachment_metadata( $second_id, [ 'animated_video' => 'second-video.mp4' ] );
+		delete_post_meta( $first_id, get_companion_index_key( $first_path ) );
+		delete_post_meta( $second_id, $second_key );
+		$this->assertFalse( metadata_exists( 'post', $second_id, $second_key ) );
+
+		$this->assertSame( $first_id, get_attachment_id_from_companion_path( $first_path ) );
+		$this->assertTrue( metadata_exists( 'post', $second_id, $second_key ) );
+
+		// Inspect query shape only during uncached lookups; neither may scan attachment metadata.
+		$scans       = 0;
+		$count_scans = static function ( $query ) use ( &$scans ) {
+			if ( str_contains( $query, 'STRAIGHT_JOIN' ) && str_contains( $query, "metadata.meta_key = '_wp_attachment_metadata'" ) ) {
+				++$scans;
+			}
+			return $query;
+		};
+
+		add_filter( 'query', $count_scans );
+		try {
+			$this->assertSame( $second_id, get_attachment_id_from_companion_path( $second_path ) );
+			$this->assertSame( 0, get_attachment_id_from_companion_path( 'directory-index/missing.mp4' ) );
+		} finally {
+			remove_filter( 'query', $count_scans );
+		}
+		$this->assertSame( 0, $scans );
+	}
+
+	public function test__companion_lookup__rebuilds_after_a_metadata_hook_cannot_index() {
+		$attachment_id = $this->create_attachment( 'directory-index-retry/image.gif' );
+		$path          = 'directory-index-retry/late-video.mp4';
+		$video_key     = get_companion_index_key( $path );
+		$poster_key    = get_companion_index_key( 'directory-index-retry/late-poster.jpg' );
+
+		$this->assertSame( 0, get_attachment_id_from_companion_path( $path ) );
+
+		// Fail only the index writes, leaving the attachment metadata write intact.
+		$fail_index_write = static fn ( $check, $id, $key ) => in_array( $key, [ $video_key, $poster_key ], true ) ? false : $check;
+		add_filter( 'add_post_metadata', $fail_index_write, 10, 3 );
+		try {
+			wp_update_attachment_metadata( $attachment_id, [
+				'animated_video'        => 'late-video.mp4',
+				'animated_video_poster' => 'late-poster.jpg',
+			] );
+		} finally {
+			remove_filter( 'add_post_metadata', $fail_index_write );
+		}
+
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, $video_key ) );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, $poster_key ) );
+		$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $path ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $video_key ) );
+		// The per-path fallback would not have indexed the unrequested poster.
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $poster_key ) );
+	}
+
+	public function test__companion_lookup__falls_back_when_a_complete_index_read_fails() {
+		global $wpdb;
+
+		$attachment_id = $this->create_attachment( 'directory-index-read-error/image.gif' );
+		$path          = 'directory-index-read-error/video.mp4';
+		$index_key     = get_companion_index_key( $path );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'video.mp4' ] );
+		$this->assertSame( 0, get_attachment_id_from_companion_path( 'directory-index-read-error/missing.mp4' ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $index_key ) );
+
+		// Fail only the indexed lookup; let the legacy query read real metadata.
+		$index_query     = $wpdb->prepare( "SELECT post_id FROM $wpdb->postmeta WHERE meta_key = %s", $index_key );
+		$read_failed     = false;
+		$fail_index_read = static function ( $query ) use ( $index_query, &$read_failed ) {
+			if ( $index_query === $query ) {
+				$read_failed = true;
+				return 'SELECT vip_test_missing_index_column';
+			}
+			return $query;
+		};
+
+		$suppress_errors = $wpdb->suppress_errors();
+		add_filter( 'query', $fail_index_read );
+		try {
+			$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $path ) );
+		} finally {
+			remove_filter( 'query', $fail_index_read );
+			$wpdb->suppress_errors( $suppress_errors );
+		}
+		$this->assertTrue( $read_failed );
+	}
+
 	public function test__attachment_path_lookup__exact_companion_precedes_case_variant_main_file() {
 		$attachment_id = $this->create_attachment( '2021/01/case-animation.gif' );
 		$variant_path  = '2021/01/Case-Poster.jpg';
