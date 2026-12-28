@@ -103,6 +103,9 @@ function get_attachment_id_from_file_path( $path ) {
 	);
 
 	$attachment_id = pick_attachment_id( $results, $path );
+	if ( ! $attachment_id ) {
+		$attachment_id = get_attachment_id_from_companion_path( $path );
+	}
 
 	wp_cache_set( $cache_key, $attachment_id, CACHE_GROUP, 5 * MINUTE_IN_SECONDS );
 
@@ -211,14 +214,70 @@ function get_attachment_id_from_image_path( $path ) {
 		}
 	}
 
+	if ( ! $attachment_id ) {
+		$attachment_id = get_attachment_id_from_companion_path( $path );
+	}
+
 	wp_cache_set( $cache_key, $attachment_id, CACHE_GROUP, 5 * MINUTE_IN_SECONDS );
 
 	return $attachment_id;
 }
 
 /**
+ * Find a WordPress 7.1 media companion that doesn't share its attachment's filename stem.
+ *
+ * @param string $path Path relative to the uploads directory.
+ * @return int Attachment ID, or 0 when no companion matches.
+ */
+function get_attachment_id_from_companion_path( $path ) {
+	global $wpdb;
+
+	$extension = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
+	if ( in_array( $extension, [ 'heic', 'heif' ], true ) ) {
+		$key = 'source_image';
+	} elseif ( in_array( $extension, [ 'mp4', 'webm' ], true ) ) {
+		$key = 'animated_video';
+	} elseif ( in_array( $extension, [ 'jpg', 'jpeg' ], true ) ) {
+		$key = 'animated_video_poster';
+	} else {
+		return 0;
+	}
+
+	$filename = wp_basename( $path );
+	$dir      = substr( $path, 0, -strlen( $filename ) );
+	// Match the serialized key/value pair to narrow candidates; verify the actual metadata below.
+	$pair = sprintf( 's:%d:"%s";s:%d:"%s";', strlen( $key ), $key, strlen( $filename ), $filename );
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Both callers cache the resolved path, including misses.
+	$candidate_ids = $wpdb->get_col(
+		$wpdb->prepare(
+			"SELECT metadata.post_id FROM $wpdb->postmeta AS attached
+			INNER JOIN $wpdb->postmeta AS metadata ON metadata.post_id = attached.post_id
+			WHERE attached.meta_key = '_wp_attached_file' AND attached.meta_value LIKE %s
+			AND metadata.meta_key = '_wp_attachment_metadata' AND metadata.meta_value LIKE %s",
+			$wpdb->esc_like( $dir ) . '%',
+			'%' . $wpdb->esc_like( $pair ) . '%'
+		)
+	);
+
+	update_meta_cache( 'post', $candidate_ids );
+	foreach ( $candidate_ids as $candidate_id ) {
+		$metadata = get_post_meta( $candidate_id, '_wp_attachment_metadata', true );
+		$file     = get_post_meta( $candidate_id, '_wp_attached_file', true );
+		if ( ! is_array( $metadata ) || ( $metadata[ $key ] ?? null ) !== $filename || ! is_string( $file ) || '' === $file ) {
+			continue;
+		}
+
+		if ( substr( $file, 0, -strlen( wp_basename( $file ) ) ) === $dir ) {
+			return (int) $candidate_id;
+		}
+	}
+
+	return 0;
+}
+
+/**
  * Paths of an attachment's files, relative to the uploads directory: its main file first, then its
- * original, copies replaced in the image editor and generated sizes.
+ * original, copies replaced in the image editor, generated sizes and media companions.
  *
  * @param int $attachment_id Attachment ID.
  * @return string[]
@@ -235,7 +294,13 @@ function get_attachment_file_paths( $attachment_id ) {
 	$backup_sizes = get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true );
 
 	$names = array_merge(
-		[ $file, $metadata['original_image'] ?? '' ],
+		[
+			$file,
+			$metadata['original_image'] ?? '',
+			$metadata['source_image'] ?? '',
+			$metadata['animated_video'] ?? '',
+			$metadata['animated_video_poster'] ?? '',
+		],
 		is_array( $sizes ) ? array_column( $sizes, 'file' ) : [],
 		is_array( $backup_sizes ) ? array_column( $backup_sizes, 'file' ) : []
 	);

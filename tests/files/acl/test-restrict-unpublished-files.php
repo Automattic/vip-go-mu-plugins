@@ -492,6 +492,40 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 		$this->assertEquals( $expected_file_visibility, check_file_visibility( false, '2021/01/' . $filename ) );
 	}
 
+	public function get_data__check_file_visibility__media_companions() {
+		return [
+			'HEIC source' => [ 'converted.jpg', 'source_image', 'camera.heic' ],
+			'MP4 video'   => [ 'animation.gif', 'animated_video', 'converted.mp4' ],
+			'WebM video'  => [ 'animation.gif', 'animated_video', 'converted.webm' ],
+			'JPEG poster' => [ 'animation.gif', 'animated_video_poster', 'poster.jpg' ],
+		];
+	}
+
+	/**
+	 * @dataProvider get_data__check_file_visibility__media_companions
+	 */
+	public function test__check_file_visibility__media_companions_follow_parent_status( $main_filename, $metadata_key, $companion_filename ) {
+		$parent_id     = $this->factory()->post->create( [ 'post_status' => 'draft' ] );
+		$main_path     = '2021/01/' . $main_filename;
+		$companion     = '2021/01/' . $companion_filename;
+		$attachment_id = $this->create_attachment( $main_path, $parent_id );
+
+		wp_update_attachment_metadata( $attachment_id, [
+			'file'        => $main_path,
+			$metadata_key => $companion_filename,
+		] );
+
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_DENIED, check_file_visibility( false, $companion ) );
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, '2021/02/' . $companion_filename ) );
+
+		wp_update_post( [
+			'ID'          => $parent_id,
+			'post_status' => 'publish',
+		] );
+
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $companion ) );
+	}
+
 	public function test__check_file_visibility__derived_file_added_after_cached_lookup() {
 		$file_path     = '2021/01/late-300x200.jpg';
 		$attachment_id = $this->create_attachment( '2021/01/late.jpg', $this->factory()->post->create( [ 'post_status' => 'draft' ] ) );
