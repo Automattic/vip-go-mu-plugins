@@ -207,11 +207,7 @@ class Sync {
 	}
 
 	private function is_sync_ratelimited(): bool {
-		// phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined
-		wp_cache_add( 'sync_ratelimit', 0, 'vip_config', self::CRON_INTERVAL );
-		$count = wp_cache_incr( 'sync_ratelimit', 1, 'vip_config' );
-
-		return (int) $count > self::MAX_SYNCS_PER_INTERVAL;
+		return _vip_count_rate_limit_event( 'sync_ratelimit', 'vip_config', self::CRON_INTERVAL ) > self::MAX_SYNCS_PER_INTERVAL;
 	}
 
 
