@@ -427,10 +427,8 @@ function wpcom_vip_track_auth_attempt( $username, $cache_group, $count_ip = true
 		 * @param string $username Username of the request.
 		 */
 		$event_window = apply_filters( "vip_{$event_type}_{$type}_window", $default, $username );
-		$type_group   = _vip_login_limit_type_group( $type, $cache_group );
 
-		wp_cache_add( $cache_keys[ "{$type}_cache_key" ], 0, $type_group, $event_window ); // phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined
-		wp_cache_incr( $cache_keys[ "{$type}_cache_key" ], 1, $type_group );
+		_vip_count_rate_limit_event( $cache_keys[ "{$type}_cache_key" ], _vip_login_limit_type_group( $type, $cache_group ), $event_window );
 	}
 
 	_vip_maybe_temporary_lock_account( $username, $cache_group, $count_ip );

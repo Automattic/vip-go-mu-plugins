@@ -1628,6 +1628,24 @@ function vip_is_jetpack_request() {
 }
 
 /**
+ * Counts an event for a rate limit, and returns how many there were in the current window, including this one.
+ *
+ * The window starts at the first event and later events don't extend it. Returns 0 if the cache is down, so
+ * limits based on the count let requests through then.
+ *
+ * @internal
+ *
+ * @param string $key    Cache key of the counter.
+ * @param string $group  Cache group of the counter. Counts are network-wide if the group is global.
+ * @param int    $window Length of the window, in seconds.
+ */
+function _vip_count_rate_limit_event( $key, $group, $window ): int {
+	wp_cache_add( $key, 0, $group, $window ); // phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined
+
+	return (int) wp_cache_incr( $key, 1, $group );
+}
+
+/**
  * Send a message to IRC
  *
  * $level can be an int of one of the following

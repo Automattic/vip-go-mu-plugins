@@ -84,8 +84,7 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 
 		// Stops at the first limit reached, so one user's blocked requests don't use up the site's limit.
 		foreach ( $limits as $key => [ $limit, $window ] ) {
-			wp_cache_add( $key, 0, CACHE_GROUP_LOGIN_LIMIT, $window ); // phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined
-			if ( wp_cache_incr( $key, 1, CACHE_GROUP_LOGIN_LIMIT ) > $limit ) {
+			if ( _vip_count_rate_limit_event( $key, CACHE_GROUP_LOGIN_LIMIT, $window ) > $limit ) {
 				return true;
 			}
 		}
