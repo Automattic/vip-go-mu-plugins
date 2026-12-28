@@ -343,13 +343,17 @@ class VIP_Go_Security_Test extends WP_UnitTestCase {
 
 		try {
 			$this->assertTrue( wp_cache_add( $pair_key, 2, $group, 60 ) );
-			$before = did_action( 'vip_password_reset_limit_unavailable' );
-			$_POST  = [ 'user_login' => $this->test_username ];
-			$errors = new WP_Error();
+			$unavailable_before = did_action( 'vip_password_reset_limit_unavailable' );
+			$exceeded_before    = did_action( 'password_reset_limit_exceeded' );
+			$_POST              = [ 'user_login' => $this->test_username ];
+			$errors             = new WP_Error();
 			do_action( 'lostpassword_post', $errors, false );
 
 			$this->assertSame( 'vip_password_reset_limit_unavailable', $errors->get_error_code() );
-			$this->assertSame( $before + 1, did_action( 'vip_password_reset_limit_unavailable' ) );
+			$this->assertSame( $unavailable_before + 1, did_action( 'vip_password_reset_limit_unavailable' ) );
+			$this->assertSame( 3, wp_cache_get( $pair_key, $group ) );
+			$this->assertFalse( wp_cache_get( CACHE_KEY_LOCK_PREFIX . $pair_key, $group ) );
+			$this->assertSame( $exceeded_before, did_action( 'password_reset_limit_exceeded' ) );
 		} finally {
 			wp_using_ext_object_cache( $used_external_cache );
 			$wp_object_cache = $original_cache;
