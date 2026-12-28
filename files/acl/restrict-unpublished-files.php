@@ -10,7 +10,8 @@ use const Automattic\VIP\Files\Acl\FILE_IS_PUBLIC;
 use const Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_DENIED;
 use const Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_ALLOWED;
 
-const CACHE_GROUP = 'vip-files-acl';
+const CACHE_GROUP         = 'vip-files-acl';
+const COMPANION_META_KEYS = [ 'source_image', 'animated_video', 'animated_video_poster' ];
 
 /**
  * Given a path determine whether the file is private or public
@@ -232,30 +233,36 @@ function get_attachment_id_from_image_path( $path ) {
 function get_attachment_id_from_companion_path( $path ) {
 	global $wpdb;
 
-	$extension = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
-	if ( in_array( $extension, [ 'heic', 'heif' ], true ) ) {
-		$key = 'source_image';
-	} elseif ( in_array( $extension, [ 'mp4', 'webm' ], true ) ) {
-		$key = 'animated_video';
-	} elseif ( in_array( $extension, [ 'jpg', 'jpeg' ], true ) ) {
-		$key = 'animated_video_poster';
-	} else {
+	$filename = wp_basename( $path );
+	if ( '' === $filename ) {
 		return 0;
 	}
 
-	$filename = wp_basename( $path );
-	$dir      = substr( $path, 0, -strlen( $filename ) );
-	// Match the serialized key/value pair to narrow candidates; verify the actual metadata below.
-	$pair = sprintf( 's:%d:"%s";s:%d:"%s";', strlen( $key ), $key, strlen( $filename ), $filename );
+	// Keep recognizing source image formats even on core versions without their MIME mappings.
+	$extension = strtolower( pathinfo( $filename, PATHINFO_EXTENSION ) );
+	$filetype  = wp_check_filetype( $filename, wp_get_mime_types() );
+	$mime_type = $filetype['type'] ?: '';
+	if ( ! in_array( $extension, [ 'heic', 'heif', 'jxl' ], true ) && ! str_starts_with( $mime_type, 'image/' ) && ! str_starts_with( $mime_type, 'video/' ) ) {
+		return 0;
+	}
+
+	$dir          = substr( $path, 0, -strlen( $filename ) );
+	$escaped_dir  = $wpdb->esc_like( $dir );
+	$stored_value = sprintf( 's:%d:"%s";', strlen( $filename ), $filename );
+
+	// Start with main files in this exact directory before inspecting their serialized metadata.
+	// A filename match is only a prefilter: it may occur in an unrelated metadata field.
 	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Both callers cache the resolved path, including misses.
 	$candidate_ids = $wpdb->get_col(
 		$wpdb->prepare(
 			"SELECT metadata.post_id FROM $wpdb->postmeta AS attached
-			INNER JOIN $wpdb->postmeta AS metadata ON metadata.post_id = attached.post_id
+			STRAIGHT_JOIN $wpdb->postmeta AS metadata ON metadata.post_id = attached.post_id
 			WHERE attached.meta_key = '_wp_attached_file' AND attached.meta_value LIKE %s
-			AND metadata.meta_key = '_wp_attachment_metadata' AND metadata.meta_value LIKE %s",
-			$wpdb->esc_like( $dir ) . '%',
-			'%' . $wpdb->esc_like( $pair ) . '%'
+			AND attached.meta_value NOT LIKE %s
+			AND metadata.meta_key = '_wp_attachment_metadata' AND LOCATE( CAST( %s AS BINARY ), metadata.meta_value ) > 0",
+			$escaped_dir . '%',
+			$escaped_dir . '%/%',
+			$stored_value
 		)
 	);
 
@@ -263,12 +270,14 @@ function get_attachment_id_from_companion_path( $path ) {
 	foreach ( $candidate_ids as $candidate_id ) {
 		$metadata = get_post_meta( $candidate_id, '_wp_attachment_metadata', true );
 		$file     = get_post_meta( $candidate_id, '_wp_attached_file', true );
-		if ( ! is_array( $metadata ) || ( $metadata[ $key ] ?? null ) !== $filename || ! is_string( $file ) || '' === $file ) {
+		if ( ! is_array( $metadata ) || ! is_string( $file ) || '' === $file || substr( $file, 0, -strlen( wp_basename( $file ) ) ) !== $dir ) {
 			continue;
 		}
 
-		if ( substr( $file, 0, -strlen( wp_basename( $file ) ) ) === $dir ) {
-			return (int) $candidate_id;
+		foreach ( COMPANION_META_KEYS as $key ) {
+			if ( ( $metadata[ $key ] ?? null ) === $filename ) {
+				return (int) $candidate_id;
+			}
 		}
 	}
 
@@ -294,15 +303,10 @@ function get_attachment_file_paths( $attachment_id ) {
 	$backup_sizes = get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true );
 
 	$names = array_merge(
-		[
-			$file,
-			$metadata['original_image'] ?? '',
-			$metadata['source_image'] ?? '',
-			$metadata['animated_video'] ?? '',
-			$metadata['animated_video_poster'] ?? '',
-		],
+		[ $file, $metadata['original_image'] ?? '' ],
 		is_array( $sizes ) ? array_column( $sizes, 'file' ) : [],
-		is_array( $backup_sizes ) ? array_column( $backup_sizes, 'file' ) : []
+		is_array( $backup_sizes ) ? array_column( $backup_sizes, 'file' ) : [],
+		array_intersect_key( $metadata, array_flip( COMPANION_META_KEYS ) )
 	);
 
 	$dir   = substr( $file, 0, -strlen( wp_basename( $file ) ) );
@@ -423,7 +427,7 @@ function send_derived_file_purges() {
 
 /**
  * URLs of an attachment's files: its main file first, then its original, copies replaced in the image
- * editor and generated sizes.
+ * editor, generated sizes and media companions.
  *
  * @param int $attachment_id Attachment ID.
  * @return string[]

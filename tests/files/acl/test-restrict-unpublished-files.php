@@ -498,6 +498,8 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 			'MP4 video'   => [ 'animation.gif', 'animated_video', 'converted.mp4' ],
 			'WebM video'  => [ 'animation.gif', 'animated_video', 'converted.webm' ],
 			'JPEG poster' => [ 'animation.gif', 'animated_video_poster', 'poster.jpg' ],
+			'PNG poster'  => [ 'animation.gif', 'animated_video_poster', 'poster.png' ],
+			'JXL source'  => [ 'converted.jpg', 'source_image', 'camera.jxl' ],
 		];
 	}
 
@@ -524,6 +526,29 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 		] );
 
 		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $companion ) );
+	}
+
+	public function test__check_file_visibility__ignores_unrelated_metadata_in_same_directory() {
+		$parent_id     = $this->factory()->post->create( [ 'post_status' => 'draft' ] );
+		$attachment_id = $this->create_attachment( '2021/01/same-directory.gif', $parent_id );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'unrelated' => 'unlisted.mp4' ] );
+
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, '2021/01/unlisted.mp4' ) );
+	}
+
+	public function test__check_file_visibility__companion_cache_follows_metadata_changes() {
+		$parent_id     = $this->factory()->post->create( [ 'post_status' => 'draft' ] );
+		$attachment_id = $this->create_attachment( '2021/01/late-companion.gif', $parent_id );
+		$path          = '2021/01/late-video.mp4';
+
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $path ) );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'late-video.mp4' ] );
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_DENIED, check_file_visibility( false, $path ) );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'replacement-video.mp4' ] );
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $path ) );
 	}
 
 	public function test__check_file_visibility__derived_file_added_after_cached_lookup() {
@@ -628,5 +653,24 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 		do_action( 'wpcom_vip_cache_pre_execute_purges', $cache_manager->get_queued_purge_urls() );
 
 		$this->assertContains( trailingslashit( dirname( wp_get_attachment_url( $attachment_id ) ) ) . 'listed-later.jpg', $cache_manager->get_queued_purge_urls() );
+	}
+
+	public function test__purge_restricted_attachment_files__companions_listed_later() {
+		$parent_id     = $this->factory()->post->create( [ 'post_status' => 'draft' ] );
+		$attachment_id = $this->create_attachment( '2021/01/purge-companions.gif', $parent_id );
+		$cache_manager = $this->hook_restricted_attachment_purges();
+
+		wp_update_attachment_metadata( $attachment_id, [
+			'source_image'          => 'purge-source.heic',
+			'animated_video'        => 'purge-video.mp4',
+			'animated_video_poster' => 'purge-poster.jpg',
+		] );
+		do_action( 'wpcom_vip_cache_pre_execute_purges', $cache_manager->get_queued_purge_urls() );
+
+		$upload_url = trailingslashit( dirname( wp_get_attachment_url( $attachment_id ) ) );
+		$purge_urls = $cache_manager->get_queued_purge_urls();
+		$this->assertContains( $upload_url . 'purge-source.heic', $purge_urls );
+		$this->assertContains( $upload_url . 'purge-video.mp4', $purge_urls );
+		$this->assertContains( $upload_url . 'purge-poster.jpg', $purge_urls );
 	}
 }
