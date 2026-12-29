@@ -173,6 +173,14 @@ function clear_path_cache( $meta_id, $post_id, $meta_key ) {
 
 	require_once __DIR__ . '/restrict-unpublished-files.php';
 
+	// The post ID is 0 when a key is deleted from every post at once. Drop all cached lookups once it's deleted.
+	if ( ! $post_id ) {
+		if ( 'deleted_post_meta' === current_filter() ) {
+			wp_cache_set_last_changed( Restrict_Unpublished_Files\CACHE_GROUP );
+		}
+		return;
+	}
+
 	// Reconcile only after core commits the change and invalidates its metadata cache.
 	if ( ( '_wp_attached_file' === $meta_key || '_wp_attachment_metadata' === $meta_key )
 		&& in_array( current_filter(), [ 'added_post_meta', 'updated_post_meta', 'deleted_post_meta' ], true )
@@ -207,6 +215,9 @@ function clear_path_cache( $meta_id, $post_id, $meta_key ) {
 
 	// Every stored main file, and the files derived from it (original, edited copies, sizes and companions).
 	$paths = array_merge( get_post_meta( $post_id, '_wp_attached_file', false ), Restrict_Unpublished_Files\get_attachment_file_paths( $post_id ) );
+
+	// The lookup keys include this time. Refresh it in case another request has changed it.
+	wp_cache_get( 'last_changed', Restrict_Unpublished_Files\CACHE_GROUP, true );
 
 	foreach ( $paths as $path ) {
 		if ( is_string( $path ) ) {
