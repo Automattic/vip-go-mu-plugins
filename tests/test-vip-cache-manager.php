@@ -347,12 +347,11 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			'user_id' => $admin,
 		] );
 
-		$get_actions = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'get_available_manual_purge_actions_config' );
-		$this->assertSame( [ 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+		$this->assertSame( [ 'url' ], $this->get_rendered_purge_actions() );
 
 		switch_to_blog( $subsite );
 		try {
-			$this->assertSame( [ 'site', 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+			$this->assertSame( [ 'site', 'url' ], $this->get_rendered_purge_actions() );
 		} finally {
 			restore_current_blog();
 		}
@@ -363,7 +362,7 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 
 		grant_super_admin( $admin );
 		try {
-			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], $this->get_rendered_purge_actions() );
 			foreach ( [ 'site', 'origin', 'uploads', 'static', 'private' ] as $scope ) {
 				$this->assertTrue( $this->can_purge( $scope ), $scope );
 			}
@@ -436,11 +435,59 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		switch_to_blog( $site_id );
 		wp_set_current_user( $admin );
 		try {
-			$get_actions = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'get_available_manual_purge_actions_config' );
-			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+			$html = $this->render_purge_dashboard();
+			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], $this->get_rendered_purge_actions( $html ) );
+			$this->assertStringNotContainsString( 'Some purge actions are unavailable', $html );
 		} finally {
 			restore_current_blog();
 		}
+	}
+
+	private function render_purge_dashboard(): string {
+		ob_start();
+		try {
+			$this->cache_manager->render_dashboard_widget();
+			return (string) ob_get_contents();
+		} finally {
+			ob_end_clean();
+		}
+	}
+
+	private function get_rendered_purge_actions( ?string $html = null ): array {
+		preg_match_all( '/<option value="([a-z]+)" data-label=/', $html ?? $this->render_purge_dashboard(), $matches );
+		return $matches[1];
+	}
+
+	public function test_dashboard_blocks_broad_purges_when_the_route_scan_is_incomplete(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Requires multisite.' );
+		}
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		// Supply an oversized network at the site-query boundary without creating 101 sites.
+		$requested  = null;
+		$fake_sites = static function ( $results, $query ) use ( &$requested ) {
+			if ( [ get_current_blog_id() ] !== $query->query_vars['site__not_in'] ) {
+				return $results;
+			}
+
+			$requested = $query->query_vars['number'];
+			return range( 1000, 1100 );
+		};
+
+		add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
+		try {
+			$html = $this->render_purge_dashboard();
+		} finally {
+			remove_filter( 'sites_pre_query', $fake_sites, 10 );
+		}
+
+		$this->assertSame( 101, $requested );
+		$this->assertStringContainsString( 'value="url"', $html );
+		$this->assertStringNotContainsString( 'value="site"', $html );
+		$this->assertStringNotContainsString( 'value="origin"', $html );
+		$this->assertStringContainsString( 'Some purge actions are unavailable', $html );
 	}
 
 	public function test_subdirectory_url_purges_are_limited_to_the_current_site(): void {
@@ -648,6 +695,10 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 	 * and on the domains they allow redirects to.
 	 */
 	public function test_user_url_purges_allow_the_site_domains(): void {
+		if ( is_multisite() && ! is_subdomain_install() ) {
+			$this->markTestSkipped( 'Site-scoped multisite aliases require a routing match.' );
+		}
+
 		$is_user_purgeable_url = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'is_user_purgeable_url' );
 		$_SERVER['HTTP_HOST']  = 'fr.example.org';
 		add_filter( 'allowed_redirect_hosts', fn( $hosts ) => array_merge( $hosts, [ 'de.example.org' ] ) );
@@ -658,6 +709,63 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		} finally {
 			$_SERVER['HTTP_HOST'] = WP_TESTS_DOMAIN;
 		}
+	}
+
+	public function test_multisite_alternate_host_requires_a_route_to_the_current_site(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$allows_alias = static fn ( $hosts ) => array_merge( $hosts, [ 'alias.example.test' ] );
+		$current_site = get_site();
+		// Model a mapping plugin that positively identifies one route on the alias.
+		$route_alias = static function ( $site, $host, $path ) use ( $current_site ) {
+			if ( 'alias.example.test' === $host && '/article/' === $path ) {
+				return $current_site;
+			}
+			return $site;
+		};
+
+		add_filter( 'allowed_redirect_hosts', $allows_alias );
+		add_filter( 'pre_get_site_by_path', $route_alias, 10, 3 );
+		try {
+			$is_purgeable = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'is_user_purgeable_url' );
+			$this->assertTrue( $is_purgeable->invoke( $this->cache_manager, 'https://alias.example.test/article/' ) );
+			$this->assertFalse( $is_purgeable->invoke( $this->cache_manager, 'https://alias.example.test/unmapped/' ) );
+		} finally {
+			remove_filter( 'pre_get_site_by_path', $route_alias, 10 );
+			remove_filter( 'allowed_redirect_hosts', $allows_alias );
+		}
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_page_cache_ajax_rejects_oversized_batches_before_url_validation(): void {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$limit              = defined( 'PURGE_BATCH_SERVER_URL' ) ? 4000 : 100;
+		$validated          = false;
+		$observe_validation = static function ( $hosts ) use ( &$validated ) {
+			$validated = true;
+			return $hosts;
+		};
+
+		add_filter( 'allowed_redirect_hosts', $observe_validation );
+		try {
+			$decoded = $this->dispatch_purge_ajax( 'wp_ajax_vip_purge_page_cache', [
+				'nonce' => wp_create_nonce( 'purge-page' ),
+				'urls'  => array_fill( 0, $limit + 1, home_url( '/article/' ) ),
+			] );
+		} finally {
+			remove_filter( 'allowed_redirect_hosts', $observe_validation );
+		}
+
+		$this->assertFalse( $decoded['success'] );
+		$this->assertSame( [ 'error' => 'Too many URLs' ], $decoded['data'] );
+		$this->assertFalse( $validated );
+		$this->assertEmpty( $this->cache_manager->get_queued_purge_urls() );
 	}
 
 	/**
