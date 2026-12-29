@@ -683,7 +683,7 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		}
 	}
 
-	public function test_mapped_child_admin_can_purge_a_url_under_a_registered_parent(): void {
+	public function test_parent_and_mapped_child_admins_can_only_purge_their_own_urls(): void {
 		if ( ! is_multisite() || is_subdomain_install() ) {
 			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
 		}
@@ -714,6 +714,24 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			$this->assertTrue( $decoded['success'] );
 			$this->assertTrue( $decoded['data']['page_purged'] );
 			$this->assertSame( [ $url ], $this->cache_manager->get_queued_purge_urls() );
+		} finally {
+			restore_current_blog();
+		}
+
+		$this->cache_manager->clear_queued_purge_urls();
+		switch_to_blog( $parent );
+		try {
+			wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+			$parent_url = home_url( '/article/' );
+
+			$decoded = $this->dispatch_purge_ajax( 'wp_ajax_vip_purge_page_cache', [
+				'nonce' => wp_create_nonce( 'purge-page' ),
+				'urls'  => [ $parent_url, $url ],
+			] );
+
+			$this->assertTrue( $decoded['success'] );
+			$this->assertTrue( $decoded['data']['page_purged'] );
+			$this->assertSame( [ $parent_url ], $this->cache_manager->get_queued_purge_urls() );
 		} finally {
 			restore_current_blog();
 		}

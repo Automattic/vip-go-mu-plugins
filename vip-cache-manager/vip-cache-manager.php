@@ -1312,9 +1312,8 @@ class WPCOM_VIP_Cache_Manager {
 		$home_path = trailingslashit( rawurldecode( $home['path'] ?? '/' ) );
 		$is_mapped = $site && ( strtolower( $site->domain ) !== $home_host || trailingslashit( $site->path ) !== $home_path );
 
-		$paths        = [];
-		$mapped_paths = [];
-		$alias_paths  = [];
+		$paths       = [];
+		$alias_paths = [];
 		foreach ( $urls as $key => $url ) {
 			$route = $this->get_user_purge_route( $url, $home_host, null !== $site );
 			if ( null === $route ) {
@@ -1329,13 +1328,7 @@ class WPCOM_VIP_Cache_Manager {
 			[ $host, $path ] = $route;
 			if ( $home_host !== $host ) {
 				$alias_paths[ $host ][ $key ] = $path;
-			} elseif ( $is_mapped ) {
-				if ( str_starts_with( trailingslashit( $path ), $home_path ) ) {
-					$mapped_paths[ $key ] = $path;
-				} else {
-					unset( $urls[ $key ] );
-				}
-			} elseif ( str_starts_with( trailingslashit( $path ), trailingslashit( $site->path ) ) ) {
+			} elseif ( str_starts_with( trailingslashit( $path ), $home_path ) ) {
 				$paths[ $key ] = $path;
 			} else {
 				unset( $urls[ $key ] );
@@ -1346,8 +1339,8 @@ class WPCOM_VIP_Cache_Manager {
 			return $urls;
 		}
 
-		if ( $mapped_paths ) {
-			$urls = $this->filter_mapped_purge_urls( $urls, $mapped_paths, $site, $home_host, $home_path );
+		if ( $paths ) {
+			$urls = $this->filter_home_purge_urls( $urls, $paths, $site, $home_host, $home_path, $is_mapped );
 		}
 
 		foreach ( $alias_paths as $host => $alias_urls ) {
@@ -1365,6 +1358,11 @@ class WPCOM_VIP_Cache_Manager {
 			}
 		}
 
+		if ( $is_mapped ) {
+			return $urls;
+		}
+
+		$paths = array_intersect_key( $paths, $urls );
 		foreach ( array_chunk( $paths, 50, true ) as $batch ) {
 			if ( count( $batch ) > 1 && $this->batch_paths_have_only_current_site( $site, $batch ) ) {
 				continue;
@@ -1430,9 +1428,9 @@ class WPCOM_VIP_Cache_Manager {
 		return [ (int) $site->blog_id ] === $site_ids;
 	}
 
-	private function filter_mapped_purge_urls( array $urls, array $paths, WP_Site $site, string $host, string $home_path ): array {
-		// Registered routes do not describe a home-only mapping. Resolve the public
-		// paths once per batch, and deny ties or more specific sites on this host.
+	private function filter_home_purge_urls( array $urls, array $paths, WP_Site $site, string $host, string $home_path, bool $is_mapped ): array {
+		// A home-only mapping can own a URL that core routes to its registered parent.
+		// Check for competing home paths once, even for sites on registered routes.
 		$other_prefixes = [];
 		$scan_complete  = true;
 		foreach ( $this->get_other_site_paths( $host ) as $other_path ) {
@@ -1447,12 +1445,18 @@ class WPCOM_VIP_Cache_Manager {
 			}
 		}
 
+		if ( ! $is_mapped && ! $other_prefixes ) {
+			return $urls;
+		}
+
 		$registered_routes = [];
 		foreach ( $paths as $key => $path ) {
-			$registered_routes[ $path ] ??= $this->allows_mapped_purge_route( $site, $host, $path, $home_path, $scan_complete );
-			if ( ! $registered_routes[ $path ] ) {
-				unset( $urls[ $key ] );
-				continue;
+			if ( $is_mapped ) {
+				$registered_routes[ $path ] ??= $this->allows_mapped_purge_route( $site, $host, $path, $home_path, $scan_complete );
+				if ( ! $registered_routes[ $path ] ) {
+					unset( $urls[ $key ] );
+					continue;
+				}
 			}
 
 			$prefix = trailingslashit( $path );
