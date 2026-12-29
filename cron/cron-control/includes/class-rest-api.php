@@ -23,6 +23,13 @@ class REST_API extends Singleton {
 	 */
 
 	/**
+	 * REST access requires an explicit, non-blank shared secret.
+	 */
+	public static function is_enabled(): bool {
+		return defined( 'WP_CRON_CONTROL_SECRET' ) && is_string( \WP_CRON_CONTROL_SECRET ) && '' !== trim( \WP_CRON_CONTROL_SECRET );
+	}
+
+	/**
 	 * Register hooks
 	 */
 	protected function class_init() {
@@ -131,7 +138,7 @@ class REST_API extends Singleton {
 	 * @return bool|\WP_Error
 	 */
 	public function check_secret( $request ) {
-		if ( false === \WP_CRON_CONTROL_SECRET ) {
+		if ( ! self::is_enabled() ) {
 			return new \WP_Error(
 				'api-disabled',
 				__( 'Cron Control REST API endpoints are disabled', 'automattic-cron-control' ),
@@ -144,7 +151,7 @@ class REST_API extends Singleton {
 		$body = $request->get_json_params();
 
 		// For now, mimic original plugin's "authentication" method. This needs to be better.
-		if ( ! isset( $body['secret'] ) || ! is_string( \WP_CRON_CONTROL_SECRET ) || ! is_string( $body['secret'] ) || ! hash_equals( \WP_CRON_CONTROL_SECRET, $body['secret'] ) ) {
+		if ( ! isset( $body['secret'] ) || ! is_string( $body['secret'] ) || ! hash_equals( \WP_CRON_CONTROL_SECRET, $body['secret'] ) ) {
 			return new \WP_Error(
 				'no-secret',
 				__( 'Secret must be specified with all requests', 'automattic-cron-control' ),

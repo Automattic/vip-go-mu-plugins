@@ -18,7 +18,7 @@ By default the plugin disables default WP cron processing. It is recommended to 
 
 == Installation ==
 
-1. Define `WP_CRON_CONTROL_SECRET` in `wp-config.php`, set to `false` to disable the REST API interface.
+1. (Optional) To enable the REST API, define `WP_CRON_CONTROL_SECRET` in `wp-config.php` as a non-blank secret string. Leave it undefined or set it to `false` for WP-CLI and runner-only setups. Without a secret, Cron Control does not register REST routes.
 1. Upload the `cron-control` directory to the `/wp-content/mu-plugins/` directory
 1. Create a file at `/wp-content/mu-plugins/cron-control.php` to load `/wp-content/mu-plugins/cron-control/cron-control.php`
 1. (optional) Set up the the cron control runner for event processing.

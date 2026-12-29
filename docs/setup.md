@@ -46,7 +46,6 @@ Common secret-backed constants used by this repo:
 - `VIP_SMTP_ENABLED`, `VIP_SMTP_USERNAME`, `VIP_SMTP_PASSWORD` (SMTP)
 - `VIP_GO_AUTH_COOKIE_KEY`, `VIP_GO_AUTH_COOKIE_IV` (vary-cache encryption)
 - `EDGE_CACHE_PURGE_CLIENT_TOKEN`, `PURGE_SERVER_TYPE`, `PURGE_BATCH_SERVER_URL` (cache purge)
-- `WP_CRON_CONTROL_SECRET` (cron-control REST security)
 
 ## Reset steps
 

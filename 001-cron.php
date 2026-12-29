@@ -25,46 +25,6 @@ function wpcom_vip_use_core_cron() {
 }
 
 /**
- * Ensure sites don't block the Cron Control endpoints
- *
- * Cron Control handles authentication itself
- */
-function wpcom_vip_permit_cron_control_rest_access( $allowed ) {
-	if ( ! class_exists( '\Automattic\WP\Cron_Control\REST_API' ) ) {
-		return $allowed;
-	}
-
-	global $wp;
-
-	$route = $wp->query_vars['rest_route'] ?? null;
-	if ( ! is_string( $route ) ) {
-		return $allowed;
-	}
-
-	// Match the method that WP_REST_Server will dispatch, including its supported overrides.
-	$request_method = $_GET['_method'] ?? $_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE'] ?? $_SERVER['REQUEST_METHOD'] ?? ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- only used in comparison
-	if ( ! is_string( $request_method ) ) {
-		return $allowed;
-	}
-
-	$request_method = strtoupper( $request_method );
-	$route          = untrailingslashit( $route );
-
-	$events_route = '/' . \Automattic\WP\Cron_Control\REST_API::API_NAMESPACE . '/' . \Automattic\WP\Cron_Control\REST_API::ENDPOINT_LIST;
-	$event_route  = '/' . \Automattic\WP\Cron_Control\REST_API::API_NAMESPACE . '/' . \Automattic\WP\Cron_Control\REST_API::ENDPOINT_RUN;
-
-	if ( $events_route === $route && 'POST' === $request_method ) {
-		return true;
-	}
-
-	if ( $event_route === $route && 'PUT' === $request_method ) {
-		return true;
-	}
-
-	return $allowed;
-}
-
-/**
  * Don't trigger Jetpack Sync's shutdown actions for cron requests
  *
  * Cron runs sync itself, and running sync on shutdown slows the endpoint response, sometimes beyond the 10-second timeout
@@ -122,11 +82,6 @@ function wpcom_vip_cron_control_event_object_to_string( $event ) {
  * Should Cron Control load
  */
 if ( ! wpcom_vip_use_core_cron() && is_blog_installed() ) {
-	/**
-	 * Prevent plugins/themes from blocking access to our routes
-	 */
-	add_filter( 'rest_authentication_errors', 'wpcom_vip_permit_cron_control_rest_access', 999 ); // hook in late to bypass any others that override our auth requirements
-
 	/**
 	 * Don't trigger Jetpack Sync on shutdown for cron requests
 	 */
