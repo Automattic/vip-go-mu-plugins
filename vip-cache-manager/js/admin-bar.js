@@ -25,12 +25,20 @@
 	 * Grab all the necessary URLs (incl. scripts and CSS) for the purge.
 	 */
 	const getURLsToPurge = ( maxUrls ) => {
-		const fullUrl = document.location.toString();
-		const ampURL = ( document.location.origin + document.location.pathname ).replace( /\/$/, '' ) + '/amp/';
-		const urls = new Set( [ fullUrl ] );
+		const urls = new Set();
+		const addURL = ( url ) => {
+			url.search = '';
+			url.hash = '';
+			urls.add( url.href );
+		};
+
+		const pageURL = new URL( document.location.href );
+		addURL( pageURL );
 
 		if ( urls.size < maxUrls ) {
-			urls.add( ampURL );
+			const ampURL = new URL( pageURL );
+			ampURL.pathname = pageURL.pathname.replace( /\/$/, '' ) + '/amp/';
+			addURL( ampURL );
 		}
 
 		for ( const asset of document.querySelectorAll( 'script[src], link[rel=stylesheet]' ) ) {
@@ -45,7 +53,7 @@
 				continue;
 			}
 			if ( url.hostname === document.location.hostname && [ 'http:', 'https:' ].includes( url.protocol ) ) {
-				urls.add( url.href );
+				addURL( url );
 			}
 		}
 
@@ -76,7 +84,7 @@
 		try {
 			const urls = getURLsToPurge( maxUrls );
 			const { success, data } = await postData( ajaxurl, { nonce, urls } );
-			if ( success !== true || ! data?.result ) {
+			if ( success !== true || ! data?.result || data.page_purged !== true ) {
 				throw new Error( 'Page cache purge was not accepted' );
 			}
 

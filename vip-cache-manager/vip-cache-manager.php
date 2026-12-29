@@ -121,7 +121,7 @@ class WPCOM_VIP_Cache_Manager {
 	 */
 	public function button_enqueue_scripts() {
 		if ( $this->current_user_can_purge_cache( 'url' ) ) {
-			wp_enqueue_script( 'purge-page-cache-btn', plugins_url( '/js/admin-bar.js', __FILE__ ), [], '1.3', true );
+			wp_enqueue_script( 'purge-page-cache-btn', plugins_url( '/js/admin-bar.js', __FILE__ ), [], '1.4', true );
 			wp_localize_script( 'purge-page-cache-btn', 'VIPPagePurge', [
 				'nonce'   => wp_create_nonce( 'purge-page' ),
 				'ajaxurl' => add_query_arg( [ 'action' => 'vip_purge_page_cache' ], admin_url( 'admin-ajax.php' ) ),
@@ -314,9 +314,17 @@ class WPCOM_VIP_Cache_Manager {
 			wp_send_json_error( [ 'error' => 'No URLs' ], 400 );
 		}
 
-		// URLs are validated in queue_purge_url.
-		foreach ( $urls as $url_to_purge ) {
-			$this->queue_purge_url( $url_to_purge );
+		$page_purged  = false;
+		$queued_count = 0;
+		foreach ( $urls as $index => $url_to_purge ) {
+			if ( ! $this->queue_purge_url( $url_to_purge ) ) {
+				continue;
+			}
+
+			++$queued_count;
+			if ( 0 === $index ) {
+				$page_purged = true;
+			}
 		}
 
 		$pixel_data = [
@@ -331,7 +339,8 @@ class WPCOM_VIP_Cache_Manager {
 		// Optimistically tell that the operation is successful and bail.
 		wp_send_json_success(
 			[
-				'result' => sprintf( '✅ %d URLS purged', count( $urls ) ),
+				'result'      => sprintf( '✅ %d URLS purged', $queued_count ),
+				'page_purged' => $page_purged,
 			]
 		);
 	}
@@ -1440,7 +1449,7 @@ class WPCOM_VIP_Cache_Manager {
 
 		$registered_routes = [];
 		foreach ( $paths as $key => $path ) {
-			$registered_routes[ $path ] ??= $this->allows_mapped_purge_route( $site, $host, $path, $scan_complete );
+			$registered_routes[ $path ] ??= $this->allows_mapped_purge_route( $site, $host, $path, $home_path, $scan_complete );
 			if ( ! $registered_routes[ $path ] ) {
 				unset( $urls[ $key ] );
 				continue;
@@ -1463,40 +1472,46 @@ class WPCOM_VIP_Cache_Manager {
 		return $urls;
 	}
 
-	private function allows_mapped_purge_route( WP_Site $site, string $host, string $path, bool $scan_complete ): bool {
-		// Without a complete scan, only a positive routing match proves ownership.
-		if ( ! $scan_complete ) {
-			$target = get_site_by_path( $host, $path );
-			return $target && $site->blog_id === $target->blog_id;
+	private function allows_mapped_purge_route( WP_Site $site, string $host, string $path, string $home_path, bool $scan_complete ): bool {
+		$ordinary_lookup = true;
+		$observe_route   = null;
+
+		if ( $scan_complete && has_filter( 'pre_get_site_by_path' ) ) {
+			// Observe whether the routing hook short-circuits core without running it twice.
+			$ordinary_lookup = false;
+			$observe_route   = static function ( $result, $domain, $request_path ) use ( $host, $path, &$ordinary_lookup ) {
+				if ( $host === $domain && $path === $request_path ) {
+					$ordinary_lookup = null === $result;
+				}
+				return $result;
+			};
+			add_filter( 'pre_get_site_by_path', $observe_route, PHP_INT_MAX, 3 );
 		}
 
-		if ( ! has_filter( 'pre_get_site_by_path' ) ) {
-			$target = get_site_by_path( $host, $path );
-			return false === $target || $site->blog_id === $target->blog_id;
-		}
-
-		// Core returns false both for a lookup miss and for an explicit routing veto.
-		// Observe the short-circuit result without changing it or running the hook twice.
-		$ordinary_lookup = false;
-		$observe_route   = static function ( $result, $domain, $request_path ) use ( $host, $path, &$ordinary_lookup ) {
-			if ( $host === $domain && $path === $request_path ) {
-				$ordinary_lookup = null === $result;
-			}
-			return $result;
-		};
-
-		add_filter( 'pre_get_site_by_path', $observe_route, PHP_INT_MAX, 3 );
 		try {
 			$target = get_site_by_path( $host, $path );
 		} finally {
-			remove_filter( 'pre_get_site_by_path', $observe_route, PHP_INT_MAX );
+			if ( null !== $observe_route ) {
+				remove_filter( 'pre_get_site_by_path', $observe_route, PHP_INT_MAX );
+			}
+		}
+
+		if ( $target && $site->blog_id === $target->blog_id ) {
+			return true;
+		}
+
+		// Only a complete home-route scan can supplement an ordinary core lookup.
+		if ( ! $scan_complete || ! $ordinary_lookup ) {
+			return false;
 		}
 
 		if ( false === $target ) {
-			return $ordinary_lookup;
+			return true;
 		}
 
-		return $site->blog_id === $target->blog_id;
+		// A mapped home may sit under a registered ancestor on the same host.
+		$target_path = trailingslashit( $target->path );
+		return strtolower( $target->domain ) === $host && $home_path !== $target_path && str_starts_with( $home_path, $target_path );
 	}
 
 	private function get_user_purge_route( $url, string $home_host, bool $site_scoped ): ?array {

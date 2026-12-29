@@ -683,6 +683,42 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		}
 	}
 
+	public function test_mapped_child_admin_can_purge_a_url_under_a_registered_parent(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		$host   = 'mapped-parent.example.org';
+		$parent = self::factory()->blog->create( [
+			'domain' => $host,
+			'path'   => '/network/',
+		] );
+		$child  = self::factory()->blog->create( [
+			'domain' => 'mapped-child.example.org',
+			'path'   => '/',
+		] );
+
+		switch_to_blog( $child );
+		try {
+			update_option( 'home', 'https://' . $host . '/network/news' );
+			wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+			$url = home_url( '/article/' );
+			$this->assertSame( $parent, (int) get_site_by_path( $host, '/network/news/article/' )->blog_id );
+
+			$decoded = $this->dispatch_purge_ajax( 'wp_ajax_vip_purge_page_cache', [
+				'nonce' => wp_create_nonce( 'purge-page' ),
+				'urls'  => [ $url ],
+			] );
+
+			$this->assertTrue( $decoded['success'] );
+			$this->assertTrue( $decoded['data']['page_purged'] );
+			$this->assertSame( [ $url ], $this->cache_manager->get_queued_purge_urls() );
+		} finally {
+			restore_current_blog();
+		}
+	}
+
 	public function get_ambiguous_purge_paths(): array {
 		return [
 			'dot segment'       => [ '/section/./article/' ],
@@ -881,6 +917,35 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		] );
 		$this->assertSame( true, $decoded['success'] );
 		$this->assertSame( '✅ 1 URLS purged', $decoded['data']['result'] );
+		$this->assertFalse( $decoded['data']['page_purged'] );
+		$this->assertSame( [ $url ], $this->cache_manager->get_queued_purge_urls() );
+	}
+
+	public function test_page_cache_ajax_does_not_confirm_rejected_page_when_an_asset_queues(): void {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$asset = home_url( '/cache-toolbar-asset.css' );
+
+		$decoded = $this->dispatch_purge_ajax( 'wp_ajax_vip_purge_page_cache', [
+			'nonce' => wp_create_nonce( 'purge-page' ),
+			'urls'  => [ 'https://example.net/page/', $asset ],
+		] );
+
+		$this->assertTrue( $decoded['success'] );
+		$this->assertFalse( $decoded['data']['page_purged'] );
+		$this->assertSame( [ $asset ], $this->cache_manager->get_queued_purge_urls() );
+	}
+
+	public function test_page_cache_ajax_confirms_page_when_an_asset_is_rejected(): void {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$url = home_url( '/cache-toolbar-page/' );
+
+		$decoded = $this->dispatch_purge_ajax( 'wp_ajax_vip_purge_page_cache', [
+			'nonce' => wp_create_nonce( 'purge-page' ),
+			'urls'  => [ $url, 'https://example.net/asset.css' ],
+		] );
+
+		$this->assertTrue( $decoded['success'] );
+		$this->assertTrue( $decoded['data']['page_purged'] );
 		$this->assertSame( [ $url ], $this->cache_manager->get_queued_purge_urls() );
 	}
 
