@@ -193,6 +193,22 @@ class VIP_Files_Acl_Pre_Wp_Utils_Test extends WP_UnitTestCase {
 				],
 			],
 
+			'literal-plus'                   => [
+				'/wp-content/uploads/cats+dogs.jpg',
+				[
+					'',
+					'cats+dogs.jpg',
+				],
+			],
+
+			'encoded-plus'                   => [
+				'/wp-content/uploads/cats%2Bdogs.jpg',
+				[
+					'',
+					'cats+dogs.jpg',
+				],
+			],
+
 			// phpcs:ignore Squiz.PHP.CommentedOutCode.Found
 			/* TODO: not supported yet
 			'resized-image' => [

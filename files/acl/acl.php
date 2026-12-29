@@ -15,7 +15,7 @@ const FILE_IS_PRIVATE_AND_ALLOWED = 'FILE_IS_PRIVATE_AND_ALLOWED';
 const FILE_IS_PRIVATE_AND_DENIED  = 'FILE_IS_PRIVATE_AND_DENIED';
 
 // Meta hooks that run clear_path_cache(), including the ones before an update or delete.
-const PATH_CACHE_HOOKS = [ 'added_post_meta', 'update_post_meta', 'updated_post_meta', 'delete_post_meta' ];
+const PATH_CACHE_HOOKS = [ 'added_post_meta', 'update_post_meta', 'updated_post_meta', 'delete_post_meta', 'deleted_post_meta' ];
 
 // Attachment meta that lists its files.
 const FILE_META_KEYS = [ '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ];
@@ -191,7 +191,39 @@ function clear_path_cache( $meta_id, $post_id, $meta_key ) {
 
 	require_once __DIR__ . '/restrict-unpublished-files.php';
 
-	// Every stored main file, and the files derived from it (original, edited copies, sizes).
+	// Reconcile only after core commits the change and invalidates its metadata cache.
+	if ( ( '_wp_attached_file' === $meta_key || '_wp_attachment_metadata' === $meta_key )
+		&& in_array( current_filter(), [ 'added_post_meta', 'updated_post_meta', 'deleted_post_meta' ], true )
+	) {
+		$companions = Restrict_Unpublished_Files\get_attachment_companion_paths( $post_id );
+		$index_keys = array_map( Restrict_Unpublished_Files\get_companion_index_key( ... ), $companions );
+
+		$deleted_keys = [];
+		foreach ( array_keys( get_post_meta( $post_id ) ) as $key ) {
+			if ( str_starts_with( $key, Restrict_Unpublished_Files\COMPANION_INDEX_KEY_PREFIX ) && ! in_array( $key, $index_keys, true ) && delete_post_meta( $post_id, $key ) ) {
+				$deleted_keys[] = $key;
+			}
+		}
+
+		// A concurrent update may have made a deleted key current again. Core clears
+		// the post-meta cache on deletion, so read the current paths before repairing.
+		if ( $deleted_keys ) {
+			$companions = Restrict_Unpublished_Files\get_attachment_companion_paths( $post_id );
+			foreach ( $companions as $path ) {
+				if ( in_array( Restrict_Unpublished_Files\get_companion_index_key( $path ), $deleted_keys, true ) ) {
+					Restrict_Unpublished_Files\invalidate_companion_directory_index( $path );
+				}
+			}
+		}
+
+		foreach ( $companions as $path ) {
+			if ( ! Restrict_Unpublished_Files\ensure_companion_path_indexed( $post_id, $path ) ) {
+				Restrict_Unpublished_Files\invalidate_companion_directory_index( $path );
+			}
+		}
+	}
+
+	// Every stored main file, and the files derived from it (original, edited copies, sizes and companions).
 	$paths = array_merge( get_post_meta( $post_id, '_wp_attached_file', false ), Restrict_Unpublished_Files\get_attachment_file_paths( $post_id ) );
 
 	foreach ( $paths as $path ) {
