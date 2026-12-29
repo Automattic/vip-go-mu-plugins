@@ -83,9 +83,6 @@ class VIP_WP_CLI__SSL__Test extends WP_UnitTestCase {
 			return;
 		}
 
-		// The main test site (http://example.org) is the non-SSL side.
-		$blog_1_id = get_current_blog_id();
-
 		$blog_2_id = $this->factory()->blog->create_object( [
 			'domain'  => 'is-ssl.com',
 			'path'    => '/',
@@ -96,21 +93,27 @@ class VIP_WP_CLI__SSL__Test extends WP_UnitTestCase {
 
 		init_is_ssl_toggle_for_multisite();
 
-		// Change from ! is_ssl() to SSL site => is_ssL() === true
+		// Switch from the non-SSL main site to the SSL site.
 		switch_to_blog( $blog_2_id );
+		try {
+			self::assertTrue( isset( $_SERVER['HTTPS'] ) );
 
-		self::assertTrue( isset( $_SERVER['HTTPS'] ) );
+			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+			$this->assertEquals( 'on', $_SERVER['HTTPS'] );
 
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-		$this->assertEquals( 'on', $_SERVER['HTTPS'] );
+			// Even switching to the same site adds an entry to the switch stack.
+			switch_to_blog( $blog_2_id );
+			try {
+				// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+				$this->assertEquals( 'on', $_SERVER['HTTPS'] );
+			} finally {
+				restore_current_blog();
+			}
+		} finally {
+			// Restore the main site before WordPress rolls back the test transaction.
+			restore_current_blog();
+		}
 
-		// Change to same site
-		switch_to_blog( $blog_2_id );
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-		$this->assertEquals( 'on', $_SERVER['HTTPS'] );
-
-		// Change from is_ssl() to non-SSL site => is_ssl() === false
-		switch_to_blog( $blog_1_id );
 		$this->assertFalse( isset( $_SERVER['HTTPS'] ) );
 	}
 }
