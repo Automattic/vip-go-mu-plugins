@@ -410,7 +410,17 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			$fake_sites = $this->simulate_large_network( ... );
 			add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
 			try {
-				$this->assertFalse( $this->can_purge( 'site' ), 'On a large network, the registered child route still blocks the purge even when its home points elsewhere.' );
+				$this->assertSame( [ 'url' ], $this->get_rendered_purge_actions() );
+
+				$response = $this->dispatch_purge_ajax( 'wp_ajax_vip_cache_manager_dashboard_purge', [
+					'nonce'        => wp_create_nonce( 'vip_cache_manager_dashboard_purge' ),
+					'purge_action' => 'site',
+				] );
+
+				$this->assertFalse( $response['success'] );
+				$this->assertSame( [ 'message' => 'Unauthorized.' ], $response['data'] );
+				$ban_urls = get_class_property_as_public( WPCOM_VIP_Cache_Manager::class, 'ban_urls' );
+				$this->assertEmpty( $ban_urls->getValue( $this->cache_manager ) );
 			} finally {
 				remove_filter( 'sites_pre_query', $fake_sites, 10 );
 			}
@@ -451,6 +461,15 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			$html = $this->render_purge_dashboard();
 			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], $this->get_rendered_purge_actions( $html ) );
 			$this->assertStringNotContainsString( 'Some purge actions are unavailable', $html );
+
+			$fake_sites = $this->simulate_large_network( ... );
+			add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
+			try {
+				$this->assertSame( [ 'url' ], $this->get_rendered_purge_actions(), 'An incomplete scan cannot establish ownership of the mapped host.' );
+				$this->assertFalse( $this->can_purge( 'site' ) );
+			} finally {
+				remove_filter( 'sites_pre_query', $fake_sites, 10 );
+			}
 
 			wp_update_site( $other_site, [
 				'domain' => 'mapped.example.test',

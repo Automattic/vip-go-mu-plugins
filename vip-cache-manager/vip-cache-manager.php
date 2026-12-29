@@ -1572,19 +1572,43 @@ class WPCOM_VIP_Cache_Manager {
 			];
 		}
 
-		$conflicts = [
+		$conflicts            = [
 			'host' => false,
 			'site' => false,
 		];
-		$host      = strtolower( $home['host'] );
-		$prefix    = trailingslashit( $home['path'] ?? '/' );
-		// Host-wide checks need only one registered match; prefix checks must
-		// account for every registered path on this host.
-		$registered_limit = $check_site_prefix ? 0 : 1;
-		foreach ( $this->get_other_site_paths( $host, $registered_limit ) as $other_path ) {
+		$host                 = strtolower( $home['host'] );
+		$prefix               = trailingslashit( $home['path'] ?? '/' );
+		$registered_conflicts = get_sites( [
+			'domain'                 => $host,
+			'site__not_in'           => [ get_current_blog_id() ],
+			'number'                 => 1,
+			'fields'                 => 'ids',
+			'update_site_meta_cache' => false,
+		] );
+		if ( $registered_conflicts ) {
+			$conflicts['host'] = true;
+			if ( ! $check_site_prefix ) {
+				return $conflicts;
+			}
+
+			if ( $this->has_registered_purge_prefix_conflict( $host, $prefix ) ) {
+				$conflicts['site'] = true;
+				return $conflicts;
+			}
+		}
+
+		foreach ( $this->get_other_site_paths( $host ) as $other_path ) {
 			if ( null === $other_path ) {
-				// On large networks, rely on registered routes. A home URL option
-				// alone does not add an edge route.
+				// Registered routes are sufficient here only for the site's own
+				// registered host. They cannot establish ownership of a mapped host.
+				$current_site = get_site();
+				if ( ! $current_site || strtolower( $current_site->domain ) !== $host ) {
+					return [
+						'host' => true,
+						'site' => true,
+					];
+				}
+
 				break;
 			}
 
@@ -1604,24 +1628,31 @@ class WPCOM_VIP_Cache_Manager {
 		return $conflicts;
 	}
 
-	private function get_other_site_paths( string $host, ?int $registered_limit = null ): Generator {
+	private function has_registered_purge_prefix_conflict( string $host, string $prefix ): bool {
+		global $wpdb;
+
+		// Match the same slash-terminated, case-sensitive prefix as the purge.
+		// Keep this an existence check; loading every site on the host is costly.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WP_Site_Query cannot look up a literal path prefix. Read live routes for authorization.
+		$match = $wpdb->get_var( $wpdb->prepare(
+			"SELECT blog_id FROM $wpdb->blogs WHERE domain = %s AND blog_id != %d
+			AND ( CAST(path AS BINARY) LIKE %s OR CAST(path AS BINARY) = %s ) LIMIT 1",
+			$host,
+			get_current_blog_id(),
+			$wpdb->esc_like( $prefix ) . '%',
+			untrailingslashit( $prefix )
+		) );
+
+		return null !== $match || '' !== $wpdb->last_error;
+	}
+
+	private function get_other_site_paths( string $host ): Generator {
 		$scan_limit = 100;
 		$query_args = [
 			'site__not_in'           => [ get_current_blog_id() ],
 			'number'                 => $scan_limit + 1,
 			'update_site_meta_cache' => false,
 		];
-
-		// Registered routes may still serve traffic when their home URLs differ.
-		// Check them first so known conflicts need no home URL lookups.
-		if ( null !== $registered_limit ) {
-			foreach ( get_sites( [
-				'domain' => $host,
-				'number' => $registered_limit,
-			] + $query_args ) as $site ) {
-				yield trailingslashit( $site->path );
-			}
-		}
 
 		// A mapped home can be on any registered domain. Report an incomplete
 		// scan rather than switching through an entire large network.
