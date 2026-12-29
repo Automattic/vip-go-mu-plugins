@@ -517,6 +517,41 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		}
 	}
 
+	public function test_mapped_home_purges_fall_back_only_on_a_registered_route_miss(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$host       = 'mapped-purge.example.org';
+		$home       = 'https://' . $host . '/news';
+		$allowed    = $home . '/article/';
+		$denied     = $home . '/unmapped/';
+		$registered = $home . '/sports/article/';
+		$other      = self::factory()->blog->create( [
+			'domain' => $host,
+			'path'   => '/news/sports/',
+		] );
+		switch_to_blog( $other );
+		try {
+			update_option( 'home', 'https://other-purge.example.org' );
+		} finally {
+			restore_current_blog();
+		}
+
+		update_option( 'home', $home );
+		$filter_urls = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'filter_user_purgeable_urls' );
+		$route       = static function ( $site, $domain, $path ) use ( $host ) {
+			return $host === $domain && '/news/unmapped/' === $path ? false : $site;
+		};
+		add_filter( 'pre_get_site_by_path', $route, 10, 3 );
+		try {
+			$this->assertSame( [ $allowed ], $filter_urls->invoke( $this->cache_manager, [ $allowed, $denied, $registered ] ) );
+		} finally {
+			remove_filter( 'pre_get_site_by_path', $route, 10 );
+		}
+	}
+
 	public function get_ambiguous_purge_paths(): array {
 		return [
 			'dot segment'       => [ '/section/./article/' ],

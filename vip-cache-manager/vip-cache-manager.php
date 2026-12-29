@@ -240,16 +240,27 @@ class WPCOM_VIP_Cache_Manager {
 		];
 	}
 
-	private function get_available_manual_purge_actions_config(): array {
-		$actions = $this->get_manual_purge_actions_config();
+	private function get_available_manual_purge_actions_config( bool $check_site_scope = true ): array {
+		$actions = array_filter( $this->get_manual_purge_actions_config(), [ $this, 'has_manual_purge_permission' ], ARRAY_FILTER_USE_KEY );
+		if ( ! $check_site_scope ) {
+			return $actions;
+		}
 
-		return array_filter(
-			$actions,
-			function ( $_config, $scope ) {
-				return $this->can_purge_cache( $scope );
-			},
-			ARRAY_FILTER_USE_BOTH
-		);
+		$scoped_actions = array_filter( $actions, [ $this, 'needs_purge_scope_check' ], ARRAY_FILTER_USE_KEY );
+		if ( ! $scoped_actions ) {
+			return $actions;
+		}
+
+		$check_site_prefix = isset( $scoped_actions['site'] ) && empty( $scoped_actions['site']['host_wide'] );
+		$conflicts         = $this->get_purge_scope_conflicts( $check_site_prefix );
+		foreach ( $scoped_actions as $scope => $config ) {
+			$key = empty( $config['host_wide'] ) ? 'site' : 'host';
+			if ( $conflicts[ $key ] ) {
+				unset( $actions[ $scope ] );
+			}
+		}
+
+		return $actions;
 	}
 
 
@@ -316,7 +327,8 @@ class WPCOM_VIP_Cache_Manager {
 	}
 
 	public function vip_purge_cache_page() {
-		if ( empty( $this->get_available_manual_purge_actions_config() ) ) {
+		// Menu registration must not enumerate sites on unrelated admin pages.
+		if ( empty( $this->get_available_manual_purge_actions_config( false ) ) ) {
 			return;
 		}
 		add_submenu_page(
@@ -402,7 +414,7 @@ class WPCOM_VIP_Cache_Manager {
 
 
 	public function enqueue_dashboard_widget_assets( $hook_suffix ) {
-		if ( 'vip_page_vip-purge-cache' !== $hook_suffix || empty( $this->get_available_manual_purge_actions_config() ) ) {
+		if ( 'vip_page_vip-purge-cache' !== $hook_suffix ) {
 			return;
 		}
 
@@ -448,11 +460,6 @@ class WPCOM_VIP_Cache_Manager {
 		}
 
 		$action = isset( $req->purge_action ) ? sanitize_key( $req->purge_action ) : '';
-		$scope  = empty( $action ) ? 'dashboard' : $action;
-
-		if ( ! $this->current_user_can_purge_cache( $scope ) ) {
-			wp_send_json_error( array( 'message' => __( 'Unauthorized.', 'vip-cache-manager' ) ), 403 );
-		}
 
 		if ( ! ( isset( $req->nonce ) && wp_verify_nonce( $req->nonce, 'vip_cache_manager_dashboard_purge' ) ) ) {
 			wp_send_json_error( array( 'message' => __( 'Unauthorized.', 'vip-cache-manager' ) ), 403 );
@@ -463,6 +470,10 @@ class WPCOM_VIP_Cache_Manager {
 		$actions = $this->get_manual_purge_actions_config();
 		if ( ! isset( $actions[ $action ] ) ) {
 			wp_send_json_error( array( 'message' => __( 'Unknown purge action.', 'vip-cache-manager' ) ), 400 );
+		}
+
+		if ( ! $this->current_user_can_purge_cache( $action ) ) {
+			wp_send_json_error( array( 'message' => __( 'Unauthorized.', 'vip-cache-manager' ) ), 403 );
 		}
 
 		$context = array();
@@ -1276,18 +1287,44 @@ class WPCOM_VIP_Cache_Manager {
 			}
 		}
 
-		$paths = [];
+		$home      = wp_parse_url( home_url() );
+		$home_host = strtolower( $home['host'] ?? '' );
+		$home_path = trailingslashit( rawurldecode( $home['path'] ?? '/' ) );
+		$is_mapped = $site && ( strtolower( $site->domain ) !== $home_host || trailingslashit( $site->path ) !== $home_path );
+
+		$paths        = [];
+		$mapped_paths = [];
 		foreach ( $urls as $key => $url ) {
-			$path = $this->get_user_purge_path( $url, $site );
-			if ( null === $path ) {
+			$route = $this->get_user_purge_route( $url, $home_host, null !== $site );
+			if ( null === $route ) {
 				unset( $urls[ $key ] );
-			} else {
+				continue;
+			}
+
+			if ( ! $site ) {
+				continue;
+			}
+
+			[ $host, $path ] = $route;
+			if ( $is_mapped && $home_host === $host ) {
+				if ( str_starts_with( trailingslashit( $path ), $home_path ) ) {
+					$mapped_paths[ $key ] = $path;
+				} else {
+					unset( $urls[ $key ] );
+				}
+			} elseif ( str_starts_with( trailingslashit( $path ), trailingslashit( $site->path ) ) ) {
 				$paths[ $key ] = $path;
+			} else {
+				unset( $urls[ $key ] );
 			}
 		}
 
 		if ( ! $site ) {
 			return $urls;
+		}
+
+		if ( $mapped_paths ) {
+			$urls = $this->filter_mapped_purge_urls( $urls, $mapped_paths, $site, $home_host, $home_path );
 		}
 
 		foreach ( array_chunk( $paths, 50, true ) as $batch ) {
@@ -1355,7 +1392,73 @@ class WPCOM_VIP_Cache_Manager {
 		return [ (int) $site->blog_id ] === $site_ids;
 	}
 
-	private function get_user_purge_path( $url, ?WP_Site $site ): ?string {
+	private function filter_mapped_purge_urls( array $urls, array $paths, WP_Site $site, string $host, string $home_path ): array {
+		// Registered routes do not describe a home-only mapping. Resolve the public
+		// paths once per batch, and deny ties or more specific sites on this host.
+		$other_prefixes = [];
+		foreach ( $this->get_other_site_home_paths( $host ) as $other_path ) {
+			$other_path = rawurldecode( $other_path );
+			if ( str_starts_with( $other_path, $home_path ) ) {
+				$other_prefixes[ $other_path ] = true;
+			}
+		}
+
+		$registered_routes = [];
+		foreach ( $paths as $key => $path ) {
+			$registered_routes[ $path ] ??= $this->allows_mapped_purge_route( $site, $host, $path );
+			if ( ! $registered_routes[ $path ] ) {
+				unset( $urls[ $key ] );
+				continue;
+			}
+
+			$prefix = trailingslashit( $path );
+			while ( str_starts_with( $prefix, $home_path ) ) {
+				if ( isset( $other_prefixes[ $prefix ] ) ) {
+					unset( $urls[ $key ] );
+					break;
+				}
+
+				if ( $prefix === $home_path ) {
+					break;
+				}
+				$prefix = substr( $prefix, 0, strrpos( substr( $prefix, 0, -1 ), '/' ) + 1 );
+			}
+		}
+
+		return $urls;
+	}
+
+	private function allows_mapped_purge_route( WP_Site $site, string $host, string $path ): bool {
+		if ( ! has_filter( 'pre_get_site_by_path' ) ) {
+			$target = get_site_by_path( $host, $path );
+			return false === $target || $site->blog_id === $target->blog_id;
+		}
+
+		// Core returns false both for a lookup miss and for an explicit routing veto.
+		// Observe the short-circuit result without changing it or running the hook twice.
+		$ordinary_lookup = false;
+		$observe_route   = static function ( $result, $domain, $request_path ) use ( $host, $path, &$ordinary_lookup ) {
+			if ( $host === $domain && $path === $request_path ) {
+				$ordinary_lookup = null === $result;
+			}
+			return $result;
+		};
+
+		add_filter( 'pre_get_site_by_path', $observe_route, PHP_INT_MAX, 3 );
+		try {
+			$target = get_site_by_path( $host, $path );
+		} finally {
+			remove_filter( 'pre_get_site_by_path', $observe_route, PHP_INT_MAX );
+		}
+
+		if ( false === $target ) {
+			return $ordinary_lookup;
+		}
+
+		return $site->blog_id === $target->blog_id;
+	}
+
+	private function get_user_purge_route( $url, string $home_host, bool $site_scoped ): ?array {
 		if ( ! is_string( $url ) ) {
 			return null;
 		}
@@ -1366,7 +1469,6 @@ class WPCOM_VIP_Cache_Manager {
 
 		// This site's hosts: home, the hosts it allows redirects to (sites served from more than one domain,
 		// e.g. one per language, add theirs), and the host the request came in on.
-		$home_host = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
 		/** This filter is documented in wp-includes/pluggable.php */
 		$site_hosts   = (array) apply_filters( 'allowed_redirect_hosts', [ $home_host ], $host );
 		$site_hosts[] = $home_host;
@@ -1382,79 +1484,93 @@ class WPCOM_VIP_Cache_Manager {
 			return null;
 		}
 
-		if ( ! $site ) {
-			return $path;
-		}
-
 		// Reject ambiguous paths rather than authorize a different path than the edge may use.
-		if ( preg_match( '~(?:^|/)\.{1,2}(?:/|$)|[\x00-\x1f\x7f\x5c%]|//~', $path ) ) {
+		if ( $site_scoped && preg_match( '~(?:^|/)\.{1,2}(?:/|$)|[\x00-\x1f\x7f\x5c%]|//~', $path ) ) {
 			return null;
 		}
 
-		if ( ! str_starts_with( trailingslashit( $path ), trailingslashit( $site->path ) ) ) {
-			return null;
-		}
-
-		return $path;
+		return [ $host, $path ];
 	}
 
 	private function requires_site_scoped_purges(): bool {
 		return is_multisite() && ! is_subdomain_install() && ! current_user_can( 'manage_network' );
 	}
 
-	private function can_purge_cache( ?string $scope = null ): bool {
-		if ( function_exists( 'is_proxied_automattician' ) && is_proxied_automattician() ) {
-			return $this->is_purge_scope_allowed( $scope );
-		}
+	private function has_manual_purge_permission( string $scope ): bool {
+		return ( function_exists( 'is_proxied_automattician' ) && is_proxied_automattician() ) || $this->has_purge_permission( $scope );
+	}
 
-		return $this->current_user_can_purge_cache( $scope );
+	private function needs_purge_scope_check( ?string $scope ): bool {
+		return null !== $scope && 'url' !== $scope && is_multisite() && ! current_user_can( 'manage_network' );
 	}
 
 	private function is_purge_scope_allowed( ?string $scope ): bool {
-		if ( null === $scope || 'url' === $scope || ! is_multisite() || current_user_can( 'manage_network' ) ) {
+		if ( ! $this->needs_purge_scope_check( $scope ) ) {
 			return true;
 		}
 
-		$actions   = $this->get_manual_purge_actions_config();
-		$host_wide = ! empty( $actions[ $scope ]['host_wide'] );
-		if ( ! $host_wide && 'site' !== $scope ) {
+		$actions = $this->get_manual_purge_actions_config();
+		if ( ! isset( $actions[ $scope ] ) ) {
 			return true;
 		}
 
+		$key = empty( $actions[ $scope ]['host_wide'] ) ? 'site' : 'host';
+		return ! $this->get_purge_scope_conflicts( 'site' === $key )[ $key ];
+	}
+
+	private function get_purge_scope_conflicts( bool $check_site_prefix = true ): array {
 		$home = wp_parse_url( home_url() );
 		if ( empty( $home['host'] ) ) {
-			return false;
+			return [
+				'host' => true,
+				'site' => true,
+			];
 		}
 
+		$conflicts = [
+			'host' => false,
+			'site' => false,
+		];
+		$host      = strtolower( $home['host'] );
+		$prefix    = trailingslashit( $home['path'] ?? '/' );
+		foreach ( $this->get_other_site_home_paths( $host ) as $other_path ) {
+			$conflicts['host'] = true;
+
+			// A site purge matches the slash-terminated prefix sent to the edge.
+			if ( str_starts_with( $other_path, $prefix ) ) {
+				$conflicts['site'] = true;
+				break;
+			}
+
+			if ( ! $check_site_prefix ) {
+				break;
+			}
+		}
+
+		return $conflicts;
+	}
+
+	private function get_other_site_home_paths( string $host ): Generator {
 		$other_site_ids = get_sites( [
 			'site__not_in' => [ get_current_blog_id() ],
 			'number'       => 0,
 			'fields'       => 'ids',
 		] );
 
-		$host   = strtolower( $home['host'] );
-		$prefix = trailingslashit( $home['path'] ?? '/' );
 		foreach ( $other_site_ids as $site_id ) {
 			// A mapped home URL can differ from both the registered domain and path.
 			$other_home = wp_parse_url( get_home_url( $site_id ) );
-			if ( empty( $other_home['host'] ) || strtolower( $other_home['host'] ) !== $host ) {
-				continue;
-			}
-
-			// A site purge matches the slash-terminated prefix sent to the edge.
-			if ( $host_wide || str_starts_with( trailingslashit( $other_home['path'] ?? '/' ), $prefix ) ) {
-				return false;
+			if ( ! empty( $other_home['host'] ) && strtolower( $other_home['host'] ) === $host ) {
+				yield trailingslashit( $other_home['path'] ?? '/' );
 			}
 		}
-
-		return true;
 	}
 
 	private function current_user_can_purge_cache( ?string $scope = null ): bool {
-		if ( ! $this->is_purge_scope_allowed( $scope ) ) {
-			return false;
-		}
+		return $this->is_purge_scope_allowed( $scope ) && $this->has_purge_permission( $scope );
+	}
 
+	private function has_purge_permission( ?string $scope ): bool {
 		return apply_filters( 'vip_cache_manager_can_purge_cache', current_user_can( 'edit_others_posts' ), wp_get_current_user(), $scope );
 	}
 }
