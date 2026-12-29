@@ -1425,9 +1425,11 @@ class WPCOM_VIP_Cache_Manager {
 		// Registered routes do not describe a home-only mapping. Resolve the public
 		// paths once per batch, and deny ties or more specific sites on this host.
 		$other_prefixes = [];
+		$scan_complete  = true;
 		foreach ( $this->get_other_site_paths( $host ) as $other_path ) {
 			if ( null === $other_path ) {
-				return array_diff_key( $urls, $paths );
+				$scan_complete = false;
+				break;
 			}
 
 			$other_path = rawurldecode( $other_path );
@@ -1438,7 +1440,7 @@ class WPCOM_VIP_Cache_Manager {
 
 		$registered_routes = [];
 		foreach ( $paths as $key => $path ) {
-			$registered_routes[ $path ] ??= $this->allows_mapped_purge_route( $site, $host, $path );
+			$registered_routes[ $path ] ??= $this->allows_mapped_purge_route( $site, $host, $path, $scan_complete );
 			if ( ! $registered_routes[ $path ] ) {
 				unset( $urls[ $key ] );
 				continue;
@@ -1461,7 +1463,13 @@ class WPCOM_VIP_Cache_Manager {
 		return $urls;
 	}
 
-	private function allows_mapped_purge_route( WP_Site $site, string $host, string $path ): bool {
+	private function allows_mapped_purge_route( WP_Site $site, string $host, string $path, bool $scan_complete ): bool {
+		// Without a complete scan, only a positive routing match proves ownership.
+		if ( ! $scan_complete ) {
+			$target = get_site_by_path( $host, $path );
+			return $target && $site->blog_id === $target->blog_id;
+		}
+
 		if ( ! has_filter( 'pre_get_site_by_path' ) ) {
 			$target = get_site_by_path( $host, $path );
 			return false === $target || $site->blog_id === $target->blog_id;

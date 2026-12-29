@@ -479,17 +479,7 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 
-		// Supply an oversized network at the site-query boundary without creating 101 sites.
-		$fake_sites = static function ( $results, $query ) {
-			if ( ! empty( $query->query_vars['domain'] ) || [ get_current_blog_id() ] !== $query->query_vars['site__not_in'] ) {
-				return $results;
-			}
-
-			$site_ids = range( 1000, 1100 );
-			$number   = (int) $query->query_vars['number'];
-
-			return $number > 0 ? array_slice( $site_ids, 0, $number ) : $site_ids;
-		};
+		$fake_sites = $this->simulate_large_network( ... );
 
 		add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
 		try {
@@ -509,6 +499,48 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$this->assertFalse( $response['success'] );
 		$this->assertSame( [ 'message' => 'Unauthorized.' ], $response['data'] );
 		$this->assertEmpty( $this->cache_manager->get_queued_purge_urls() );
+	}
+
+	private function simulate_large_network( $results, $query ) {
+		// Supply an oversized network at the site-query boundary without creating 101 sites.
+		if ( ! empty( $query->query_vars['domain'] ) || [ get_current_blog_id() ] !== $query->query_vars['site__not_in'] ) {
+			return $results;
+		}
+
+		$site_ids = range( 1000, 1100 );
+		$number   = (int) $query->query_vars['number'];
+
+		return $number > 0 ? array_slice( $site_ids, 0, $number ) : $site_ids;
+	}
+
+	public function test_large_network_requires_a_positive_match_for_mapped_url_purges(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		$site_id = self::factory()->blog->create( [
+			'domain' => 'brand.example.test',
+			'path'   => '/',
+		] );
+		$admin   = self::factory()->user->create();
+		add_user_to_blog( $site_id, $admin, 'administrator' );
+		update_blog_option( $site_id, 'home', 'https://www.brand.example.test' );
+		$filter_urls = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'filter_user_purgeable_urls' );
+		$fake_sites  = $this->simulate_large_network( ... );
+
+		switch_to_blog( $site_id );
+		wp_set_current_user( $admin );
+		add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
+		try {
+			$homepage = home_url( '/' );
+			$this->assertSame( [ $homepage ], $filter_urls->invoke( $this->cache_manager, [ $homepage ] ) );
+
+			update_option( 'home', 'https://unregistered.example.test' );
+			$this->assertSame( [], $filter_urls->invoke( $this->cache_manager, [ home_url( '/' ) ] ) );
+		} finally {
+			remove_filter( 'sites_pre_query', $fake_sites, 10 );
+			restore_current_blog();
+		}
 	}
 
 	public function test_subdirectory_url_purges_are_limited_to_the_current_site(): void {
