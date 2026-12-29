@@ -167,8 +167,25 @@ function keep_deleted_post_files_restricted( $post_id, $post ) {
  * @param string    $meta_key Meta key.
  */
 function clear_path_cache( $meta_id, $post_id, $meta_key ) {
-	// The post ID is 0 when a key is deleted from every post at once.
-	if ( ! $post_id || ! in_array( $meta_key, FILE_META_KEYS, true ) ) {
+	if ( ! in_array( $meta_key, FILE_META_KEYS, true ) ) {
+		return;
+	}
+
+	// The post ID is 0 when a key is deleted from every post at once. Handle each attachment that has it.
+	if ( ! $post_id ) {
+		global $wpdb;
+
+		$ids = implode( ',', array_map( 'intval', (array) $meta_id ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- integer IDs; reads the rows about to be deleted.
+		$post_ids = $wpdb->get_col( "SELECT DISTINCT post_id FROM $wpdb->postmeta WHERE meta_id IN ($ids) AND post_id > 0" );
+
+		foreach ( array_chunk( $post_ids, 100 ) as $batch ) {
+			_prime_post_caches( $batch, false, true );
+			foreach ( $batch as $id ) {
+				clear_path_cache( $meta_id, (int) $id, $meta_key );
+			}
+		}
+
 		return;
 	}
 
