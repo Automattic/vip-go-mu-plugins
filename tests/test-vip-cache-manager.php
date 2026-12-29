@@ -306,8 +306,6 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Both handlers reject the nonce before the page-cache success path reads VIP_GO_APP_ID, so these run in-process.
-	 *
 	 * @dataProvider get_ajax_nonce_cases
 	 */
 	public function test_ajax_rejects_bad_nonce_without_queueing( string $hook, string $nonce_case ): void {
@@ -466,28 +464,35 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 
 		// Supply an oversized network at the site-query boundary without creating 101 sites.
-		$requested  = null;
-		$fake_sites = static function ( $results, $query ) use ( &$requested ) {
+		$fake_sites = static function ( $results, $query ) {
 			if ( [ get_current_blog_id() ] !== $query->query_vars['site__not_in'] ) {
 				return $results;
 			}
 
-			$requested = $query->query_vars['number'];
-			return range( 1000, 1100 );
+			$site_ids = range( 1000, 1100 );
+			$number   = (int) $query->query_vars['number'];
+
+			return $number > 0 ? array_slice( $site_ids, 0, $number ) : $site_ids;
 		};
 
 		add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
 		try {
-			$html = $this->render_purge_dashboard();
+			$html     = $this->render_purge_dashboard();
+			$response = $this->dispatch_purge_ajax( 'wp_ajax_vip_cache_manager_dashboard_purge', [
+				'nonce'        => wp_create_nonce( 'vip_cache_manager_dashboard_purge' ),
+				'purge_action' => 'site',
+			] );
 		} finally {
 			remove_filter( 'sites_pre_query', $fake_sites, 10 );
 		}
 
-		$this->assertSame( 101, $requested );
 		$this->assertStringContainsString( 'value="url"', $html );
 		$this->assertStringNotContainsString( 'value="site"', $html );
 		$this->assertStringNotContainsString( 'value="origin"', $html );
 		$this->assertStringContainsString( 'Some purge actions are unavailable', $html );
+		$this->assertFalse( $response['success'] );
+		$this->assertSame( [ 'message' => 'Unauthorized.' ], $response['data'] );
+		$this->assertEmpty( $this->cache_manager->get_queued_purge_urls() );
 	}
 
 	public function test_subdirectory_url_purges_are_limited_to_the_current_site(): void {
@@ -717,32 +722,34 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		}
 
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
-		$allows_alias = static fn ( $hosts ) => array_merge( $hosts, [ 'alias.example.test' ] );
-		$current_site = get_site();
+		$allows_alias   = static fn ( $hosts ) => array_merge( $hosts, [ 'alias.example.test' ] );
+		$current_site   = get_site();
+		$resolved_paths = [];
 		// Model a mapping plugin that positively identifies one route on the alias.
-		$route_alias = static function ( $site, $host, $path ) use ( $current_site ) {
-			if ( 'alias.example.test' === $host && '/article/' === $path ) {
-				return $current_site;
+		$route_alias = static function ( $site, $host, $path ) use ( $current_site, &$resolved_paths ) {
+			if ( 'alias.example.test' !== $host ) {
+				return $site;
 			}
-			return $site;
+
+			$resolved_paths[] = $path;
+			return '/article/' === $path ? $current_site : false;
 		};
 
 		add_filter( 'allowed_redirect_hosts', $allows_alias );
 		add_filter( 'pre_get_site_by_path', $route_alias, 10, 3 );
 		try {
-			$is_purgeable = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'is_user_purgeable_url' );
-			$this->assertTrue( $is_purgeable->invoke( $this->cache_manager, 'https://alias.example.test/article/' ) );
-			$this->assertFalse( $is_purgeable->invoke( $this->cache_manager, 'https://alias.example.test/unmapped/' ) );
+			$allowed = [ 'https://alias.example.test/article/?a', 'https://alias.example.test/article/?b' ];
+			$batch   = array_merge( $allowed, [ 'https://alias.example.test/unmapped/?a', 'https://alias.example.test/unmapped/?b' ] );
+			$filter  = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'filter_user_purgeable_urls' );
+
+			$this->assertSame( $allowed, $filter->invoke( $this->cache_manager, $batch ) );
+			$this->assertSame( [ '/article/', '/unmapped/' ], $resolved_paths );
 		} finally {
 			remove_filter( 'pre_get_site_by_path', $route_alias, 10 );
 			remove_filter( 'allowed_redirect_hosts', $allows_alias );
 		}
 	}
 
-	/**
-	 * @runInSeparateProcess
-	 * @preserveGlobalState disabled
-	 */
 	public function test_page_cache_ajax_rejects_oversized_batches_before_url_validation(): void {
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
 		$limit              = defined( 'PURGE_BATCH_SERVER_URL' ) ? 4000 : 100;
@@ -768,15 +775,7 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$this->assertEmpty( $this->cache_manager->get_queued_purge_urls() );
 	}
 
-	/**
-	 * @runInSeparateProcess
-	 * @preserveGlobalState disabled
-	 */
 	public function test_page_cache_ajax_denies_subscriber_with_valid_nonce(): void {
-		if ( ! defined( 'VIP_GO_APP_ID' ) ) {
-			define( 'VIP_GO_APP_ID', 12345 );
-		}
-
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'subscriber' ] ) );
 		$url = home_url( '/cache-permission-test/' );
 
@@ -790,23 +789,19 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$this->assertEmpty( $this->cache_manager->get_queued_purge_urls() );
 	}
 
-	/**
-	 * @runInSeparateProcess
-	 * @preserveGlobalState disabled
-	 */
-	public function test_page_cache_ajax_valid_nonce_queues_url(): void {
-		if ( ! defined( 'VIP_GO_APP_ID' ) ) {
-			define( 'VIP_GO_APP_ID', 12345 );
-		}
-
+	public function test_page_cache_ajax_accepts_a_batch_at_the_limit(): void {
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
-		$url = home_url( '/cache-nonce-test/' );
+		$url    = home_url( '/cache-nonce-test/' );
+		$limit  = defined( 'PURGE_BATCH_SERVER_URL' ) ? 4000 : 100;
+		$urls   = array_fill( 0, $limit - 1, 'https://example.net/page/' );
+		$urls[] = $url;
 
 		$decoded = $this->dispatch_purge_ajax( 'wp_ajax_vip_purge_page_cache', [
 			'nonce' => wp_create_nonce( 'purge-page' ),
-			'urls'  => [ $url, 'https://example.net/page/' ],
+			'urls'  => $urls,
 		] );
 		$this->assertSame( true, $decoded['success'] );
+		$this->assertSame( '✅ 1 URLS purged', $decoded['data']['result'] );
 		$this->assertSame( [ $url ], $this->cache_manager->get_queued_purge_urls() );
 	}
 

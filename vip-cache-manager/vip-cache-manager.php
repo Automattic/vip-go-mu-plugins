@@ -121,10 +121,11 @@ class WPCOM_VIP_Cache_Manager {
 	 */
 	public function button_enqueue_scripts() {
 		if ( $this->current_user_can_purge_cache( 'url' ) ) {
-			wp_enqueue_script( 'purge-page-cache-btn', plugins_url( '/js/admin-bar.js', __FILE__ ), [], '1.2', true );
+			wp_enqueue_script( 'purge-page-cache-btn', plugins_url( '/js/admin-bar.js', __FILE__ ), [], '1.3', true );
 			wp_localize_script( 'purge-page-cache-btn', 'VIPPagePurge', [
 				'nonce'   => wp_create_nonce( 'purge-page' ),
 				'ajaxurl' => add_query_arg( [ 'action' => 'vip_purge_page_cache' ], admin_url( 'admin-ajax.php' ) ),
+				'maxUrls' => $this->get_max_purge_urls(),
 			] );
 		}
 	}
@@ -297,6 +298,9 @@ class WPCOM_VIP_Cache_Manager {
 
 		$urls = isset( $req->urls ) && is_array( $req->urls ) ? $req->urls : [];
 		if ( count( $urls ) > $this->get_max_purge_urls() ) {
+			\Automattic\VIP\Stats\send_pixel( [
+				'vip-cache-url-purge-status' => 'deny-too-many-urls',
+			] );
 			wp_send_json_error( [ 'error' => 'Too many URLs' ], 400 );
 		}
 
@@ -315,11 +319,14 @@ class WPCOM_VIP_Cache_Manager {
 			$this->queue_purge_url( $url_to_purge );
 		}
 
-		\Automattic\VIP\Stats\send_pixel( [
-			'vip-cache-action'            => 'user-url-purge',
-			'vip-cache-url-purge-by-site' => VIP_GO_APP_ID,
-			'vip-cache-url-purge-status'  => 'success',
-		] );
+		$pixel_data = [
+			'vip-cache-action'           => 'user-url-purge',
+			'vip-cache-url-purge-status' => 'success',
+		];
+		if ( defined( 'VIP_GO_APP_ID' ) ) {
+			$pixel_data['vip-cache-url-purge-by-site'] = VIP_GO_APP_ID;
+		}
+		\Automattic\VIP\Stats\send_pixel( $pixel_data );
 
 		// Optimistically tell that the operation is successful and bail.
 		wp_send_json_success(
@@ -1335,10 +1342,15 @@ class WPCOM_VIP_Cache_Manager {
 		}
 
 		foreach ( $alias_paths as $host => $alias_urls ) {
+			$ownership_by_path = [];
 			foreach ( $alias_urls as $key => $path ) {
-				// A redirect allowlist only admits a candidate host; routing must confirm ownership.
-				$target_site = get_site_by_path( $host, $path );
-				if ( ! $target_site || $site->blog_id !== $target_site->blog_id ) {
+				if ( ! isset( $ownership_by_path[ $path ] ) ) {
+					// A redirect allowlist only admits a candidate host; routing must confirm ownership.
+					$target_site                = get_site_by_path( $host, $path );
+					$ownership_by_path[ $path ] = $target_site && $site->blog_id === $target_site->blog_id;
+				}
+
+				if ( ! $ownership_by_path[ $path ] ) {
 					unset( $urls[ $key ] );
 				}
 			}
