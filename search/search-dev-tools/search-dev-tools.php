@@ -212,63 +212,74 @@ function count_query_body_members( $node ): int {
 function query_body_index_references( $node ): \Generator {
 	foreach ( $node as $name => $value ) {
 		if ( is_object( $value ) ) {
-			switch ( $name ) {
-				case 'terms':
-					foreach ( $value as $lookup ) {
-						// A terms lookup requires both an id and path. Do not confuse it with
-						// options or metadata on an aggregation named "terms".
-						if ( is_object( $lookup ) && isset( $lookup->id, $lookup->path ) ) {
-							yield $lookup->index ?? null;
-						}
-					}
-					break;
-
-				case 'more_like_this':
-					foreach ( [ $value->like ?? [], $value->unlike ?? [] ] as $items ) {
-						foreach ( is_array( $items ) ? $items : [ $items ] as $item ) {
-							if ( is_object( $item ) && property_exists( $item, '_index' ) ) {
-								yield $item->_index;
-							}
-						}
-					}
-					break;
-
-				case 'geo_shape':
-				case 'shape':
-					foreach ( $value as $field ) {
-						if ( isset( $field->indexed_shape ) ) {
-							// Without an explicit index, Elasticsearch looks up the shape in `shapes`.
-							yield $field->indexed_shape->index ?? null;
-						}
-					}
-					break;
-
-				case 'percolate':
-					if ( property_exists( $value, 'index' ) ) {
-						yield $value->index;
-					}
-					break;
-
-				case 'runtime_mappings':
-					foreach ( $value as $field ) {
-						if ( 'lookup' === ( $field->type ?? null ) ) {
-							yield $field->target_index ?? null;
-						}
-					}
-					break;
-
-				case 'wrapper':
-					// The nested query is encoded and not visible to the JSON walk.
-					if ( is_string( $value->query ?? null ) ) {
-						yield null;
-					}
-					break;
-			}
+			yield from direct_query_body_index_references( $name, $value );
 		}
 
 		if ( is_object( $value ) || is_array( $value ) ) {
 			yield from query_body_index_references( $value );
 		}
+	}
+}
+
+/**
+ * Find index references directly under a named search-body object.
+ *
+ * @param string|int $name Search-body member name.
+ * @param object     $value Decoded JSON object.
+ * @return \Generator References, or null when the target can't be established from the JSON.
+ */
+function direct_query_body_index_references( $name, object $value ): \Generator {
+	switch ( $name ) {
+		case 'terms':
+			foreach ( $value as $lookup ) {
+				// A terms lookup requires both an id and path. Do not confuse it with
+				// options or metadata on an aggregation named "terms".
+				if ( is_object( $lookup ) && isset( $lookup->id, $lookup->path ) ) {
+					yield $lookup->index ?? null;
+				}
+			}
+			break;
+
+		case 'more_like_this':
+			foreach ( [ $value->like ?? [], $value->unlike ?? [] ] as $items ) {
+				foreach ( is_array( $items ) ? $items : [ $items ] as $item ) {
+					if ( is_object( $item ) && property_exists( $item, '_index' ) ) {
+						yield $item->_index;
+					}
+				}
+			}
+			break;
+
+		case 'geo_shape':
+		case 'shape':
+			foreach ( $value as $field ) {
+				if ( isset( $field->indexed_shape ) ) {
+					// Without an explicit index, Elasticsearch looks up the shape in `shapes`.
+					yield $field->indexed_shape->index ?? null;
+				}
+			}
+			break;
+
+		case 'percolate':
+			if ( property_exists( $value, 'index' ) ) {
+				yield $value->index;
+			}
+			break;
+
+		case 'runtime_mappings':
+			foreach ( $value as $field ) {
+				if ( 'lookup' === ( $field->type ?? null ) ) {
+					yield $field->target_index ?? null;
+				}
+			}
+			break;
+
+		case 'wrapper':
+			// The nested query is encoded and not visible to the JSON walk.
+			if ( is_string( $value->query ?? null ) ) {
+				yield null;
+			}
+			break;
 	}
 }
 
