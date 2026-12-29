@@ -1425,7 +1425,7 @@ class WPCOM_VIP_Cache_Manager {
 		// Registered routes do not describe a home-only mapping. Resolve the public
 		// paths once per batch, and deny ties or more specific sites on this host.
 		$other_prefixes = [];
-		foreach ( $this->get_other_site_home_paths( $host ) as $other_path ) {
+		foreach ( $this->get_other_site_paths( $host ) as $other_path ) {
 			if ( null === $other_path ) {
 				return array_diff_key( $urls, $paths );
 			}
@@ -1570,7 +1570,7 @@ class WPCOM_VIP_Cache_Manager {
 		];
 		$host      = strtolower( $home['host'] );
 		$prefix    = trailingslashit( $home['path'] ?? '/' );
-		foreach ( $this->get_other_site_home_paths( $host ) as $other_path ) {
+		foreach ( $this->get_other_site_paths( $host, true ) as $other_path ) {
 			if ( null === $other_path ) {
 				return [
 					'host' => true,
@@ -1594,24 +1594,31 @@ class WPCOM_VIP_Cache_Manager {
 		return $conflicts;
 	}
 
-	private function get_other_site_home_paths( string $host ): Generator {
-		// Home URL filters may map a site from any registered domain. Never infer
-		// that a partial list proves isolation, or switch through an entire large network.
-		$scan_limit     = 100;
-		$other_site_ids = get_sites( [
+	private function get_other_site_paths( string $host, bool $include_registered_paths = false ): Generator {
+		$scan_limit = 100;
+		$query_args = [
 			'site__not_in'           => [ get_current_blog_id() ],
 			'number'                 => $scan_limit + 1,
-			'fields'                 => 'ids',
 			'update_site_meta_cache' => false,
-		] );
+		];
 
+		// Registered routes may still serve traffic when their home URLs differ.
+		// Check them first so known conflicts need no home URL lookups.
+		if ( $include_registered_paths ) {
+			foreach ( get_sites( [ 'domain' => $host ] + $query_args ) as $site ) {
+				yield trailingslashit( $site->path );
+			}
+		}
+
+		// A mapped home can be on any registered domain. A partial list cannot
+		// prove isolation, and switching through an entire large network is too costly.
+		$other_site_ids = get_sites( [ 'fields' => 'ids' ] + $query_args );
 		if ( count( $other_site_ids ) > $scan_limit ) {
 			yield null;
 			return;
 		}
 
 		foreach ( $other_site_ids as $site_id ) {
-			// A mapped home URL can differ from both the registered domain and path.
 			$other_home = wp_parse_url( get_home_url( $site_id ) );
 			if ( ! empty( $other_home['host'] ) && strtolower( $other_home['host'] ) === $host ) {
 				yield trailingslashit( $other_home['path'] ?? '/' );

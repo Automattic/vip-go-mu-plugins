@@ -398,6 +398,16 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			update_blog_option( $child, 'home', home_url( 'sports/' ) );
 
 			$this->assertFalse( $this->can_purge( 'site' ), 'The site purge includes the mapped child site.' );
+
+			update_blog_option( $child, 'home', 'https://sports.example.test' );
+			$this->assertTrue( $this->can_purge( 'site' ), 'The child now has an isolated route.' );
+
+			wp_update_site( $child, [
+				'domain' => $domain,
+				'path'   => '/news/sports/',
+			] );
+			$this->assertSame( 'https://sports.example.test', get_home_url( $child ) );
+			$this->assertFalse( $this->can_purge( 'site' ), 'The purge includes the registered child route even when its home points elsewhere.' );
 			$this->assertTrue( $this->can_purge( 'url' ), 'Single-URL purges remain available.' );
 
 			grant_super_admin( $admin );
@@ -425,10 +435,9 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		update_blog_option( $site_id, 'home', 'https://mapped.example.test' );
 
 		$other_site = self::factory()->blog->create( [
-			'domain' => 'mapped.example.test',
-			'path'   => '/elsewhere/',
+			'domain' => 'elsewhere.example.test',
+			'path'   => '/',
 		] );
-		update_blog_option( $other_site, 'home', 'https://elsewhere.example.test' );
 
 		switch_to_blog( $site_id );
 		wp_set_current_user( $admin );
@@ -436,6 +445,13 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			$html = $this->render_purge_dashboard();
 			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], $this->get_rendered_purge_actions( $html ) );
 			$this->assertStringNotContainsString( 'Some purge actions are unavailable', $html );
+
+			wp_update_site( $other_site, [
+				'domain' => 'mapped.example.test',
+				'path'   => '/elsewhere/',
+			] );
+
+			$this->assertSame( [ 'url' ], $this->get_rendered_purge_actions() );
 		} finally {
 			restore_current_blog();
 		}
@@ -465,7 +481,7 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 
 		// Supply an oversized network at the site-query boundary without creating 101 sites.
 		$fake_sites = static function ( $results, $query ) {
-			if ( [ get_current_blog_id() ] !== $query->query_vars['site__not_in'] ) {
+			if ( ! empty( $query->query_vars['domain'] ) || [ get_current_blog_id() ] !== $query->query_vars['site__not_in'] ) {
 				return $results;
 			}
 
