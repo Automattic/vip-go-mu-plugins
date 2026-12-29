@@ -265,7 +265,17 @@ function query_body_index_references( object $body ): \Generator {
 		yield null;
 	}
 
-	foreach ( is_array( $body->rescore ?? null ) ? $body->rescore : [ $body->rescore ?? null ] as $rescore ) {
+	yield from rescore_index_references( $body->rescore ?? null );
+}
+
+/**
+ * Inspect rescore queries, accepting either a single rescore or a list.
+ *
+ * @param mixed $rescores Rescore definition or list of definitions.
+ * @return \Generator Index references.
+ */
+function rescore_index_references( $rescores ): \Generator {
+	foreach ( is_array( $rescores ) ? $rescores : [ $rescores ] as $rescore ) {
 		if ( is_object( $rescore ) && isset( $rescore->query->rescore_query ) ) {
 			yield from query_node_index_references( $rescore->query->rescore_query );
 		}
@@ -382,33 +392,56 @@ function aggregation_index_references( $aggregations ): \Generator {
 	}
 
 	foreach ( $aggregations as $aggregation ) {
-		if ( ! is_object( $aggregation ) ) {
-			continue;
+		if ( is_object( $aggregation ) ) {
+			yield from aggregation_definition_index_references( $aggregation );
 		}
+	}
+}
 
-		if ( isset( $aggregation->filter ) ) {
-			yield from query_node_index_references( $aggregation->filter );
+/**
+ * Inspect query-bearing members of one aggregation definition and its children.
+ *
+ * @param object $aggregation Aggregation definition.
+ * @return \Generator Index references.
+ */
+function aggregation_definition_index_references( object $aggregation ): \Generator {
+	yield from aggregation_filter_index_references( $aggregation );
+
+	if ( isset( $aggregation->top_hits->highlight ) ) {
+		yield from highlight_index_references( $aggregation->top_hits->highlight );
+	}
+
+	foreach ( [ 'aggs', 'aggregations' ] as $name ) {
+		if ( isset( $aggregation->$name ) ) {
+			yield from aggregation_index_references( $aggregation->$name );
 		}
-		if ( is_object( $aggregation->adjacency_matrix->filters ?? null ) ) {
-			yield from query_node_index_references( (array) $aggregation->adjacency_matrix->filters );
+	}
+}
+
+/**
+ * Inspect query filters at the known aggregation positions.
+ *
+ * @param object $aggregation Aggregation definition.
+ * @return \Generator Index references.
+ */
+function aggregation_filter_index_references( object $aggregation ): \Generator {
+	if ( isset( $aggregation->filter ) ) {
+		yield from query_node_index_references( $aggregation->filter );
+	}
+
+	if ( is_object( $aggregation->adjacency_matrix->filters ?? null ) ) {
+		yield from query_node_index_references( (array) $aggregation->adjacency_matrix->filters );
+	}
+
+	foreach ( [ 'significant_terms', 'significant_text' ] as $type ) {
+		if ( isset( $aggregation->$type->background_filter ) ) {
+			yield from query_node_index_references( $aggregation->$type->background_filter );
 		}
-		foreach ( [ 'significant_terms', 'significant_text' ] as $type ) {
-			if ( isset( $aggregation->$type->background_filter ) ) {
-				yield from query_node_index_references( $aggregation->$type->background_filter );
-			}
-		}
-		if ( isset( $aggregation->top_hits->highlight ) ) {
-			yield from highlight_index_references( $aggregation->top_hits->highlight );
-		}
-		if ( isset( $aggregation->filters->filters ) ) {
-			$filters = $aggregation->filters->filters;
-			yield from query_node_index_references( is_object( $filters ) ? (array) $filters : $filters );
-		}
-		foreach ( [ 'aggs', 'aggregations' ] as $name ) {
-			if ( isset( $aggregation->$name ) ) {
-				yield from aggregation_index_references( $aggregation->$name );
-			}
-		}
+	}
+
+	if ( isset( $aggregation->filters->filters ) ) {
+		$filters = $aggregation->filters->filters;
+		yield from query_node_index_references( is_object( $filters ) ? (array) $filters : $filters );
 	}
 }
 
@@ -422,33 +455,16 @@ function aggregation_index_references( $aggregations ): \Generator {
 function direct_query_body_index_references( $name, object $value ): \Generator {
 	switch ( $name ) {
 		case 'terms':
-			foreach ( $value as $lookup ) {
-				// A terms lookup requires both an id and path. Do not confuse it with
-				// options or metadata on an aggregation named "terms".
-				if ( is_object( $lookup ) && isset( $lookup->id, $lookup->path ) ) {
-					yield $lookup->index ?? null;
-				}
-			}
+			yield from terms_lookup_index_references( $value );
 			break;
 
 		case 'more_like_this':
-			foreach ( [ $value->like ?? [], $value->unlike ?? [] ] as $items ) {
-				foreach ( is_array( $items ) ? $items : [ $items ] as $item ) {
-					if ( is_object( $item ) && property_exists( $item, '_index' ) ) {
-						yield $item->_index;
-					}
-				}
-			}
+			yield from more_like_this_index_references( $value );
 			break;
 
 		case 'geo_shape':
 		case 'shape':
-			foreach ( $value as $field ) {
-				if ( isset( $field->indexed_shape ) ) {
-					// Without an explicit index, Elasticsearch looks up the shape in `shapes`.
-					yield $field->indexed_shape->index ?? null;
-				}
-			}
+			yield from indexed_shape_index_references( $value );
 			break;
 
 		case 'percolate':
@@ -458,11 +474,7 @@ function direct_query_body_index_references( $name, object $value ): \Generator 
 			break;
 
 		case 'runtime_mappings':
-			foreach ( $value as $field ) {
-				if ( 'lookup' === ( $field->type ?? null ) ) {
-					yield $field->target_index ?? null;
-				}
-			}
+			yield from runtime_mapping_index_references( $value );
 			break;
 
 		case 'wrapper':
@@ -474,6 +486,67 @@ function direct_query_body_index_references( $name, object $value ): \Generator 
 
 		default:
 			break;
+	}
+}
+
+/**
+ * Find indexes in actual terms lookup clauses.
+ *
+ * @param object $terms Terms query body.
+ * @return \Generator Index references.
+ */
+function terms_lookup_index_references( object $terms ): \Generator {
+	foreach ( $terms as $lookup ) {
+		// A terms lookup requires both an id and path. Do not confuse it with
+		// options or metadata on an aggregation named "terms".
+		if ( is_object( $lookup ) && isset( $lookup->id, $lookup->path ) ) {
+			yield $lookup->index ?? null;
+		}
+	}
+}
+
+/**
+ * Find indexes in more-like-this document references.
+ *
+ * @param object $query More-like-this query body.
+ * @return \Generator Index references.
+ */
+function more_like_this_index_references( object $query ): \Generator {
+	foreach ( [ $query->like ?? [], $query->unlike ?? [] ] as $items ) {
+		foreach ( is_array( $items ) ? $items : [ $items ] as $item ) {
+			if ( is_object( $item ) && property_exists( $item, '_index' ) ) {
+				yield $item->_index;
+			}
+		}
+	}
+}
+
+/**
+ * Find indexes in indexed shape references.
+ *
+ * @param object $query Shape query body.
+ * @return \Generator Index references.
+ */
+function indexed_shape_index_references( object $query ): \Generator {
+	foreach ( $query as $field ) {
+		if ( isset( $field->indexed_shape ) ) {
+			// Without an explicit index, Elasticsearch looks up the shape in `shapes`.
+			yield $field->indexed_shape->index ?? null;
+		}
+	}
+}
+
+/**
+ * Find target indexes in runtime lookup mappings.
+ *
+ * @param object $mappings Runtime mappings.
+ * @return \Generator Index references.
+ */
+function runtime_mapping_index_references( object $mappings ): \Generator {
+	foreach ( $mappings as $field ) {
+		if ( 'lookup' === ( $field->type ?? null ) ) {
+			yield $field->target_index ?? null;
+		}
 	}
 }
 
