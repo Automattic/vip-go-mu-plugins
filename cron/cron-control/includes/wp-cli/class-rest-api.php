@@ -1,6 +1,6 @@
 <?php
 /**
- * Interact with plugin's REST API via WP-CLI
+ * Inspect the current event queue via WP-CLI
  *
  * @package a8c_Cron_Control
  */
@@ -8,9 +8,10 @@
 namespace Automattic\WP\Cron_Control\CLI;
 
 use Automattic\WP\Cron_Control\Event;
+use Automattic\WP\Cron_Control\Events;
 
 /**
- * Make requests to Cron Control's REST API
+ * Keep the original rest-api command name for backwards compatibility.
  */
 class REST_API extends \WP_CLI_Command {
 	/**
@@ -21,35 +22,17 @@ class REST_API extends \WP_CLI_Command {
 	 * @param array $assoc_args Array of flags.
 	 */
 	public function get_queue( $args, $assoc_args ) {
-		// Build and make request.
-		$queue_request = new \WP_REST_Request( 'POST', '/' . \Automattic\WP\Cron_Control\REST_API::API_NAMESPACE . '/' . \Automattic\WP\Cron_Control\REST_API::ENDPOINT_LIST );
-		$queue_request->add_header( 'Content-Type', 'application/json' );
-		$queue_request->set_body(
-			wp_json_encode(
-				array(
-					'secret' => \WP_CRON_CONTROL_SECRET,
-				)
-			)
-		);
-
-		$queue_request = rest_do_request( $queue_request );
-
-		// Oh well.
-		if ( $queue_request->is_error() ) {
-			\WP_CLI::error( $queue_request->as_error()->get_error_message() );
-		}
-
-		// Get the decoded JSON object returned by the API.
-		$queue_response = $queue_request->get_data();
+		$events = Events::instance();
+		$queue  = 0 === $events->run_disabled() ? $events->get_events()['events'] : [];
 
 		// No events, nothing more to do.
-		if ( empty( $queue_response['events'] ) ) {
+		if ( empty( $queue ) ) {
 			\WP_CLI::warning( __( 'No events in the current queue', 'automattic-cron-control' ) );
 			return;
 		}
 
 		// Prepare items for display.
-		$events_for_display      = $this->format_events( $queue_response['events'] );
+		$events_for_display      = $this->format_events( $queue );
 		$total_events_to_display = count( $events_for_display );
 		/* translators: 1: Event count */
 		\WP_CLI::log( sprintf( _n( 'Displaying %s event', 'Displaying %s events', $total_events_to_display, 'automattic-cron-control' ), number_format_i18n( $total_events_to_display ) ) );
@@ -102,7 +85,7 @@ class REST_API extends \WP_CLI_Command {
 				'scheduled_for'  => date_i18n( TIME_FORMAT, $event->get_timestamp() ),
 				'internal_event' => $event->is_internal() ? __( 'true', 'automattic-cron-control' ) : '',
 				'schedule_name'  => is_null( $event->get_schedule() ) ? __( 'n/a', 'automattic-cron-control' ) : $event->get_schedule(),
-				'event_args'     => maybe_serialize( $event->get_args ),
+				'event_args'     => maybe_serialize( $event->get_args() ),
 			];
 		}
 
