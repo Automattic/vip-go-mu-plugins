@@ -336,6 +336,86 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 				JSON,
 				200,
 			],
+			'aggregation named terms with lookup-shaped metadata is not a query' => [
+				'{"aggs":{"terms":{"terms":{"field":"tags"},"meta":{"tags":{"index":"other-index","id":"1","path":"tags"}}}}}',
+				200,
+			],
+			'wrapper field in a match query is not an encoded query' => [
+				'{"query":{"match":{"wrapper":{"query":"plain text"}}}}',
+				200,
+			],
+			'ordinary terms field named wrapper is not an encoded query' => [
+				'{"query":{"terms":{"wrapper":["alpha","beta"]}}}',
+				200,
+			],
+			'foreign lookup in nested aggregation filter is rejected' => [
+				'{"aggs":{"outer":{"terms":{"field":"tags"},"aggs":{"inner":{"filter":{"bool":{"must":[{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}]}}}}}}}',
+				403,
+			],
+			'foreign lookup in keyed filters aggregation is rejected' => [
+				'{"aggregations":{"named":{"filters":{"filters":{"candidate":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}}',
+				403,
+			],
+			'foreign lookup in pinned organic query is rejected' => [
+				'{"query":{"pinned":{"ids":["1"],"organic":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}',
+				403,
+			],
+			'foreign lookup in rule organic query is rejected' => [
+				'{"query":{"rule":{"ruleset_id":"rules","match_criteria":{},"organic":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}',
+				403,
+			],
+			'foreign lookup in top-level knn filter is rejected' => [
+				'{"knn":{"field":"vector","query_vector":[1],"k":1,"num_candidates":2,"filter":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}',
+				403,
+			],
+			'foreign lookup in query knn filter is rejected' => [
+				'{"query":{"knn":{"field":"vector","query_vector":[1],"num_candidates":2,"filter":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}',
+				403,
+			],
+			'foreign lookup in top-level knn array filter is rejected' => [
+				'{"knn":[{"field":"vector","query_vector":[1],"k":1,"num_candidates":2,"filter":[{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}]}]}',
+				403,
+			],
+			'foreign lookup in adjacency matrix filter is rejected' => [
+				'{"aggs":{"related":{"adjacency_matrix":{"filters":{"candidate":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}}',
+				403,
+			],
+			'foreign lookup in significant terms background filter is rejected' => [
+				'{"aggs":{"related":{"significant_terms":{"field":"tags","background_filter":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}',
+				403,
+			],
+			'foreign lookup in significant text background filter is rejected' => [
+				'{"aggs":{"related":{"significant_text":{"field":"text","background_filter":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}',
+				403,
+			],
+			'foreign lookup in highlight query is rejected' => [
+				'{"highlight":{"fields":{"text":{"highlight_query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}',
+				403,
+			],
+			'highlight field named wrapper is not an opaque query' => [
+				'{"highlight":{"fields":{"wrapper":{"type":"plain"}}}}',
+				200,
+			],
+			'foreign lookup in top hits highlight query is rejected' => [
+				'{"aggs":{"hits":{"top_hits":{"highlight":{"fields":{"text":{"highlight_query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}}}}',
+				403,
+			],
+			'foreign lookup in nested inner hits highlight query is rejected' => [
+				'{"query":{"nested":{"path":"comments","query":{"match_all":{}},"inner_hits":{"highlight":{"fields":{"comments.text":{"highlight_query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}}}}',
+				403,
+			],
+			'inner hits highlight field named wrapper is not an opaque query' => [
+				'{"query":{"nested":{"path":"comments","query":{"match_all":{}},"inner_hits":{"highlight":{"fields":{"wrapper":{"type":"plain"}}}}}}}',
+				200,
+			],
+			'opaque wrapper in pinned organic query is rejected' => [
+				'{"query":{"pinned":{"ids":["1"],"organic":{"wrapper":{"query":"e30="}}}}}',
+				403,
+			],
+			'retriever trees are rejected rather than skipped' => [
+				'{"retriever":{"standard":{"query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}',
+				403,
+			],
 			'raw JSON preserves large numbers and treats string colons as data' => [
 				<<<'JSON'
 				{"query":{"bool":{"filter":[{"term":{"label":"quote\": colon: path\\"}},{"term":{"number":9223372036854775809}}]}}}

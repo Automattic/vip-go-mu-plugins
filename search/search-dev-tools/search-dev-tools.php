@@ -160,28 +160,54 @@ function validate_query_body_indexes( $body ): ?\WP_Error {
 		return new \WP_Error( 'rest_invalid_param', 'query must be a JSON object', [ 'status' => 400 ] );
 	}
 
-	// In valid JSON, every colon outside a string separates a member name from its value.
 	// PHP collapses duplicate names when decoding; reject any body the walk would only see in part.
-	$original_members = preg_match_all( '~"(?:[^"\\\\]++|\\\\.)*+"(*SKIP)(*F)|:~s', $body );
-	$decoded_members  = count_query_body_members( $query );
-	if ( $original_members !== $decoded_members ) {
+	if ( count_json_member_separators( $body ) !== count_query_body_members( $query ) ) {
 		return new \WP_Error( 'rest_invalid_param', 'query must not contain duplicate object keys', [ 'status' => 400 ] );
 	}
 
 	$index_pattern   = search_index_name_pattern();
 	$allowed_indexes = [];
+	$index_error     = null;
 	foreach ( query_body_index_references( $query ) as $index ) {
 		if ( ! is_string( $index ) || ! preg_match( "#^$index_pattern$#D", $index ) || ( ! isset( $allowed_indexes[ $index ] ) && ! can_search_index( $index ) ) ) {
-			return new \WP_Error(
+			$index_error = new \WP_Error(
 				'rest_forbidden_query_index',
 				'The query contains an index reference that is not allowed or an encoded query.',
 				[ 'status' => 403 ]
 			);
+			break;
 		}
 		$allowed_indexes[ $index ] = true;
 	}
 
-	return null;
+	return $index_error;
+}
+
+/**
+ * Count member separators outside JSON strings. The caller has already validated the JSON.
+ *
+ * @param string $body Raw JSON body.
+ * @return int
+ */
+function count_json_member_separators( string $body ): int {
+	$count     = 0;
+	$in_string = false;
+	$escaped   = false;
+
+	for ( $i = 0, $length = strlen( $body ); $i < $length; ++$i ) {
+		$character = $body[ $i ];
+		if ( $escaped ) {
+			$escaped = false;
+		} elseif ( $in_string && '\\' === $character ) {
+			$escaped = true;
+		} elseif ( '"' === $character ) {
+			$in_string = ! $in_string;
+		} elseif ( ! $in_string && ':' === $character ) {
+			++$count;
+		}
+	}
+
+	return $count;
 }
 
 /**
@@ -202,21 +228,186 @@ function count_query_body_members( $node ): int {
 }
 
 /**
- * Find secondary reads in Elasticsearch 7/8 search bodies. Queries can also be nested in
- * aggregations, rescorers and filters, so inspect objects and arrays throughout the body.
+ * Find secondary reads in Elasticsearch 7/8 search bodies at known query positions.
+ * Aggregation names, metadata and field names are not query clauses.
  * This is defense in depth, not a substitute for backend authorization of secondary reads.
  *
- * @param array|object $node Part of the decoded search body.
+ * @param object $body Decoded search body.
  * @return \Generator References, or null when the target can't be established from the JSON.
  */
-function query_body_index_references( $node ): \Generator {
+function query_body_index_references( object $body ): \Generator {
+	foreach ( [ 'query', 'post_filter' ] as $name ) {
+		if ( isset( $body->$name ) ) {
+			yield from query_node_index_references( $body->$name );
+		}
+	}
+
+	foreach ( [ 'aggs', 'aggregations' ] as $name ) {
+		if ( isset( $body->$name ) ) {
+			yield from aggregation_index_references( $body->$name );
+		}
+	}
+
+	if ( isset( $body->runtime_mappings ) && is_object( $body->runtime_mappings ) ) {
+		yield from direct_query_body_index_references( 'runtime_mappings', $body->runtime_mappings );
+	}
+
+	if ( isset( $body->knn ) ) {
+		yield from knn_index_references( $body->knn );
+	}
+
+	if ( isset( $body->highlight ) ) {
+		yield from highlight_index_references( $body->highlight );
+	}
+
+	// Retriever trees can introduce new query-bearing positions. Reject rather than skip them.
+	if ( isset( $body->retriever ) ) {
+		yield null;
+	}
+
+	foreach ( is_array( $body->rescore ?? null ) ? $body->rescore : [ $body->rescore ?? null ] as $rescore ) {
+		if ( is_object( $rescore ) && isset( $rescore->query->rescore_query ) ) {
+			yield from query_node_index_references( $rescore->query->rescore_query );
+		}
+	}
+}
+
+/**
+ * Inspect an actual query clause or an array of query clauses.
+ *
+ * @param mixed $node Query clause or array of clauses.
+ * @return \Generator Index references.
+ */
+function query_node_index_references( $node ): \Generator {
+	if ( is_array( $node ) ) {
+		foreach ( $node as $clause ) {
+			yield from query_node_index_references( $clause );
+		}
+		return;
+	}
+
+	if ( ! is_object( $node ) ) {
+		return;
+	}
+
 	foreach ( $node as $name => $value ) {
-		if ( is_object( $value ) ) {
-			yield from direct_query_body_index_references( $name, $value );
+		if ( ! is_object( $value ) ) {
+			continue;
 		}
 
-		if ( is_object( $value ) || is_array( $value ) ) {
-			yield from query_body_index_references( $value );
+		yield from direct_query_body_index_references( $name, $value );
+		if ( is_compound_query_clause( $name ) ) {
+			yield from compound_query_index_references( $value );
+		}
+	}
+}
+
+/**
+ * Whether a query clause can contain other query clauses.
+ *
+ * @param string $name Clause name.
+ * @return bool
+ */
+function is_compound_query_clause( string $name ): bool {
+	return in_array( $name, [ 'bool', 'boosting', 'constant_score', 'dis_max', 'function_score', 'nested', 'has_child', 'has_parent', 'script_score', 'pinned', 'rule', 'knn', 'span_near', 'span_or', 'span_not', 'span_first', 'span_containing', 'span_within' ], true );
+}
+
+/**
+ * Descend only through query-bearing members, not arbitrary field names or metadata.
+ *
+ * @param object $clause Compound query clause.
+ * @return \Generator Index references.
+ */
+function compound_query_index_references( object $clause ): \Generator {
+	foreach ( [ 'query', 'filter', 'must', 'must_not', 'should', 'positive', 'negative', 'queries', 'clauses', 'include', 'exclude', 'match', 'big', 'little', 'organic' ] as $name ) {
+		if ( isset( $clause->$name ) ) {
+			yield from query_node_index_references( $clause->$name );
+		}
+	}
+
+	if ( is_array( $clause->functions ?? null ) ) {
+		foreach ( $clause->functions as $function ) {
+			if ( is_object( $function ) && isset( $function->filter ) ) {
+				yield from query_node_index_references( $function->filter );
+			}
+		}
+	}
+
+	if ( isset( $clause->inner_hits->highlight ) ) {
+		yield from highlight_index_references( $clause->inner_hits->highlight );
+	}
+}
+
+/**
+ * Inspect filters in top-level kNN search definitions.
+ *
+ * @param mixed $knn kNN search definition or list of definitions.
+ * @return \Generator Index references.
+ */
+function knn_index_references( $knn ): \Generator {
+	foreach ( is_array( $knn ) ? $knn : [ $knn ] as $search ) {
+		if ( is_object( $search ) && isset( $search->filter ) ) {
+			yield from query_node_index_references( $search->filter );
+		}
+	}
+}
+
+/**
+ * Inspect per-field highlight queries, without treating field names as query clauses.
+ *
+ * @param mixed $highlight Highlight definition.
+ * @return \Generator Index references.
+ */
+function highlight_index_references( $highlight ): \Generator {
+	if ( ! is_object( $highlight ) || ! is_object( $highlight->fields ?? null ) ) {
+		return;
+	}
+
+	foreach ( $highlight->fields as $field ) {
+		if ( is_object( $field ) && isset( $field->highlight_query ) ) {
+			yield from query_node_index_references( $field->highlight_query );
+		}
+	}
+}
+
+/**
+ * Traverse aggregation definitions while ignoring their names and metadata.
+ *
+ * @param mixed $aggregations Aggregation definitions.
+ * @return \Generator Index references.
+ */
+function aggregation_index_references( $aggregations ): \Generator {
+	if ( ! is_object( $aggregations ) ) {
+		return;
+	}
+
+	foreach ( $aggregations as $aggregation ) {
+		if ( ! is_object( $aggregation ) ) {
+			continue;
+		}
+
+		if ( isset( $aggregation->filter ) ) {
+			yield from query_node_index_references( $aggregation->filter );
+		}
+		if ( is_object( $aggregation->adjacency_matrix->filters ?? null ) ) {
+			yield from query_node_index_references( (array) $aggregation->adjacency_matrix->filters );
+		}
+		foreach ( [ 'significant_terms', 'significant_text' ] as $type ) {
+			if ( isset( $aggregation->$type->background_filter ) ) {
+				yield from query_node_index_references( $aggregation->$type->background_filter );
+			}
+		}
+		if ( isset( $aggregation->top_hits->highlight ) ) {
+			yield from highlight_index_references( $aggregation->top_hits->highlight );
+		}
+		if ( isset( $aggregation->filters->filters ) ) {
+			$filters = $aggregation->filters->filters;
+			yield from query_node_index_references( is_object( $filters ) ? (array) $filters : $filters );
+		}
+		foreach ( [ 'aggs', 'aggregations' ] as $name ) {
+			if ( isset( $aggregation->$name ) ) {
+				yield from aggregation_index_references( $aggregation->$name );
+			}
 		}
 	}
 }
@@ -279,6 +470,9 @@ function direct_query_body_index_references( $name, object $value ): \Generator 
 			if ( is_string( $value->query ?? null ) ) {
 				yield null;
 			}
+			break;
+
+		default:
 			break;
 	}
 }
