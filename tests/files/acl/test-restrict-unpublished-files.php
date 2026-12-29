@@ -703,6 +703,102 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 		$this->assertTrue( $read_failed );
 	}
 
+	public function test__companion_lookup__uses_path_fallback_while_directory_scan_is_locked() {
+		$dir           = 'directory-index-locked/';
+		$attachment_id = $this->create_attachment( $dir . 'image.gif' );
+		$video_path    = $dir . 'video.mp4';
+		$poster_key    = get_companion_index_key( $dir . 'poster.jpg' );
+
+		wp_update_attachment_metadata( $attachment_id, [
+			'animated_video'        => 'video.mp4',
+			'animated_video_poster' => 'poster.jpg',
+		] );
+		delete_post_meta( $attachment_id, get_companion_index_key( $video_path ) );
+		delete_post_meta( $attachment_id, $poster_key );
+
+		// Seed the cache state of a scan held by another request without depending on timing.
+		$directory_key = get_companion_directory_cache_key( $dir );
+		$scan_key      = 'companion-directory-scan-locked-test';
+		wp_cache_set( $directory_key, 'locked-test', CACHE_GROUP );
+		wp_cache_set( $scan_key, 1, CACHE_GROUP );
+		try {
+			$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $video_path ) );
+			$this->assertFalse( metadata_exists( 'post', $attachment_id, $poster_key ) );
+		} finally {
+			wp_cache_delete( $scan_key, CACHE_GROUP );
+			wp_cache_delete( $directory_key, CACHE_GROUP );
+		}
+	}
+
+	public function test__companion_lookup__does_not_complete_an_invalidated_scan() {
+		$dir           = 'directory-index-invalidated/';
+		$attachment_id = $this->create_attachment( $dir . 'image.gif' );
+		$path          = $dir . 'video.mp4';
+		$directory_key = get_companion_directory_cache_key( $dir );
+		$generation    = 'invalidated-test';
+		$complete_key  = 'companion-directory-complete-' . $generation;
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'video.mp4' ] );
+		delete_post_meta( $attachment_id, get_companion_index_key( $path ) );
+		wp_cache_set( $directory_key, $generation, CACHE_GROUP );
+
+		// Simulate a writer invalidating this generation while the directory query is in flight.
+		$invalidate_scan = static function ( $query ) use ( $path ) {
+			if ( str_starts_with( $query, 'SELECT DISTINCT attached.post_id' ) ) {
+				invalidate_companion_directory_index( $path );
+			}
+			return $query;
+		};
+
+		add_filter( 'query', $invalidate_scan );
+		try {
+			$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $path ) );
+			$this->assertFalse( wp_cache_get( $directory_key, CACHE_GROUP ) );
+			$this->assertFalse( wp_cache_get( $complete_key, CACHE_GROUP ) );
+		} finally {
+			remove_filter( 'query', $invalidate_scan );
+			wp_cache_delete( $directory_key, CACHE_GROUP );
+			wp_cache_delete( $complete_key, CACHE_GROUP );
+			wp_cache_delete( 'companion-directory-scan-' . $generation, CACHE_GROUP );
+		}
+	}
+
+	public function test__companion_lookup__uses_path_fallback_after_directory_scan_fails() {
+		global $wpdb;
+
+		$dir           = 'directory-index-scan-error/';
+		$attachment_id = $this->create_attachment( $dir . 'image.gif' );
+		$path          = $dir . 'video.mp4';
+		$directory_key = get_companion_directory_cache_key( $dir );
+		$generation    = 'scan-error-test';
+		$complete_key  = 'companion-directory-complete-' . $generation;
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'video.mp4' ] );
+		delete_post_meta( $attachment_id, get_companion_index_key( $path ) );
+		wp_cache_set( $directory_key, $generation, CACHE_GROUP );
+
+		// Fail only the directory query; the per-path query still reads real metadata.
+		$fail_scan = static function ( $query ) {
+			if ( str_starts_with( $query, 'SELECT DISTINCT attached.post_id' ) ) {
+				return 'SELECT vip_test_missing_directory_column';
+			}
+			return $query;
+		};
+
+		$suppress_errors = $wpdb->suppress_errors();
+		add_filter( 'query', $fail_scan );
+		try {
+			$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $path ) );
+			$this->assertFalse( wp_cache_get( $complete_key, CACHE_GROUP ) );
+		} finally {
+			remove_filter( 'query', $fail_scan );
+			$wpdb->suppress_errors( $suppress_errors );
+			wp_cache_delete( $directory_key, CACHE_GROUP );
+			wp_cache_delete( $complete_key, CACHE_GROUP );
+			wp_cache_delete( 'companion-directory-scan-' . $generation, CACHE_GROUP );
+		}
+	}
+
 	public function test__attachment_path_lookup__exact_companion_precedes_case_variant_main_file() {
 		$attachment_id = $this->create_attachment( '2021/01/case-animation.gif' );
 		$variant_path  = '2021/01/Case-Poster.jpg';

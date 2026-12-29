@@ -13,6 +13,8 @@ use const Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_ALLOWED;
 const CACHE_GROUP                = 'vip-files-acl';
 const COMPANION_META_KEYS        = [ 'source_image', 'animated_video', 'animated_video_poster' ];
 const COMPANION_INDEX_KEY_PREFIX = '_vip_companion_';
+// Periodically recheck metadata written outside WordPress hooks or missed by cache invalidation.
+const COMPANION_DIRECTORY_TTL = 15 * MINUTE_IN_SECONDS;
 
 /**
  * Given a path determine whether the file is private or public
@@ -333,7 +335,8 @@ function ensure_companion_directory_indexed( $dir ) {
 	$directory_key = get_companion_directory_cache_key( $dir );
 	$generation    = wp_cache_get( $directory_key, CACHE_GROUP );
 	if ( false === $generation ) {
-		wp_cache_add( $directory_key, wp_generate_uuid4(), CACHE_GROUP, DAY_IN_SECONDS );
+		// phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined -- The directory TTL is 15 minutes.
+		wp_cache_add( $directory_key, wp_generate_uuid4(), CACHE_GROUP, COMPANION_DIRECTORY_TTL );
 		$generation = wp_cache_get( $directory_key, CACHE_GROUP, true );
 		if ( false === $generation ) {
 			return false;
@@ -352,26 +355,26 @@ function ensure_companion_directory_indexed( $dir ) {
 		return false;
 	}
 
-	$escaped_dir       = $wpdb->esc_like( $dir );
-	$metadata_patterns = array_map(
+	$escaped_dir        = $wpdb->esc_like( $dir );
+	$metadata_patterns  = array_map(
 		static fn ( $key ) => '%' . $wpdb->esc_like( sprintf( 's:%d:"%s";', strlen( $key ), $key ) ) . '%',
 		COMPANION_META_KEYS
 	);
+	$metadata_predicate = implode( ' OR ', array_fill( 0, count( $metadata_patterns ), 'metadata.meta_value LIKE %s' ) );
+	$query_args         = array_merge( [ $escaped_dir . '%', $escaped_dir . '%/%' ], $metadata_patterns );
 
 	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Cache successful directory scans, not candidate lists.
 	$candidate_ids = $wpdb->get_col(
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders -- The predicate consists only of fixed SQL and one placeholder per metadata key.
 		$wpdb->prepare(
 			"SELECT DISTINCT attached.post_id FROM $wpdb->postmeta AS attached
 			STRAIGHT_JOIN $wpdb->postmeta AS metadata ON metadata.post_id = attached.post_id
 			WHERE attached.meta_key = '_wp_attached_file' AND attached.meta_value LIKE %s
 			AND attached.meta_value NOT LIKE %s AND metadata.meta_key = '_wp_attachment_metadata'
-			AND ( metadata.meta_value LIKE %s OR metadata.meta_value LIKE %s OR metadata.meta_value LIKE %s )",
-			$escaped_dir . '%',
-			$escaped_dir . '%/%',
-			$metadata_patterns[0],
-			$metadata_patterns[1],
-			$metadata_patterns[2]
+			AND ( $metadata_predicate )",
+			$query_args
 		)
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders
 	);
 	if ( $wpdb->last_error ) {
 		return false;
@@ -396,7 +399,8 @@ function ensure_companion_directory_indexed( $dir ) {
 		return false;
 	}
 
-	wp_cache_set( $complete_key, 1, CACHE_GROUP, DAY_IN_SECONDS );
+	// phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined -- The directory TTL is 15 minutes.
+	wp_cache_set( $complete_key, 1, CACHE_GROUP, COMPANION_DIRECTORY_TTL );
 	return $generation;
 }
 
