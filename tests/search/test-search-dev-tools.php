@@ -337,7 +337,7 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 				200,
 			],
 			'aggregation named terms with lookup-shaped metadata is not a query' => [
-				'{"aggs":{"terms":{"terms":{"field":"tags"},"meta":{"tags":{"index":"other-index","id":"1","path":"tags"}}}}}',
+				'{"aggs":{"terms":{"terms":{"field":"tags"},"meta":{"tags":{"index":"other-index"},"id":"1","path":"tags"}}}}',
 				200,
 			],
 			'wrapper field in a match query is not an encoded query' => [
