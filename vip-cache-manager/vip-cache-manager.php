@@ -1411,12 +1411,43 @@ class WPCOM_VIP_Cache_Manager {
 	}
 
 	private function is_purge_scope_allowed( ?string $scope ): bool {
-		if ( null === $scope || ! $this->requires_site_scoped_purges() ) {
+		if ( null === $scope || 'url' === $scope || ! is_multisite() || current_user_can( 'manage_network' ) ) {
 			return true;
 		}
 
-		$actions = $this->get_manual_purge_actions_config();
-		return empty( $actions[ $scope ]['host_wide'] );
+		$actions   = $this->get_manual_purge_actions_config();
+		$host_wide = ! empty( $actions[ $scope ]['host_wide'] );
+		if ( ! $host_wide && 'site' !== $scope ) {
+			return true;
+		}
+
+		$home = wp_parse_url( home_url() );
+		if ( empty( $home['host'] ) ) {
+			return false;
+		}
+
+		$other_site_ids = get_sites( [
+			'site__not_in' => [ get_current_blog_id() ],
+			'number'       => 0,
+			'fields'       => 'ids',
+		] );
+
+		$host   = strtolower( $home['host'] );
+		$prefix = trailingslashit( $home['path'] ?? '/' );
+		foreach ( $other_site_ids as $site_id ) {
+			// A mapped home URL can differ from both the registered domain and path.
+			$other_home = wp_parse_url( get_home_url( $site_id ) );
+			if ( empty( $other_home['host'] ) || strtolower( $other_home['host'] ) !== $host ) {
+				continue;
+			}
+
+			// A site purge matches the slash-terminated prefix sent to the edge.
+			if ( $host_wide || str_starts_with( trailingslashit( $other_home['path'] ?? '/' ), $prefix ) ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	private function current_user_can_purge_cache( ?string $scope = null ): bool {

@@ -340,15 +340,16 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$admin = self::factory()->user->create( [ 'role' => 'administrator' ] );
 		wp_set_current_user( $admin );
 
-		$get_actions = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'get_available_manual_purge_actions_config' );
-		$this->assertSame( [ 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
-
 		$network = get_network();
 		$subsite = self::factory()->blog->create( [
 			'domain'  => $network->domain,
 			'path'    => $network->path . 'news/',
 			'user_id' => $admin,
 		] );
+
+		$get_actions = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'get_available_manual_purge_actions_config' );
+		$this->assertSame( [ 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+
 		switch_to_blog( $subsite );
 		try {
 			$this->assertSame( [ 'site', 'url' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
@@ -368,6 +369,77 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			}
 		} finally {
 			revoke_super_admin( $admin );
+		}
+	}
+
+	public function test_whole_site_purge_requires_network_permission_when_a_child_site_shares_its_prefix(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Requires multisite.' );
+		}
+
+		$admin   = self::factory()->user->create();
+		$domain  = get_network()->domain;
+		$site_id = self::factory()->blog->create( [
+			'domain'  => $domain,
+			'path'    => '/news/',
+			'user_id' => $admin,
+		] );
+		self::factory()->blog->create( [
+			'domain' => $domain,
+			'path'   => '/newsroom/',
+		] );
+
+		switch_to_blog( $site_id );
+		wp_set_current_user( $admin );
+		try {
+			$this->assertTrue( $this->can_purge( 'site' ), 'A neighbouring path does not share the purge prefix.' );
+
+			$child = self::factory()->blog->create( [
+				'domain' => 'sports.example.test',
+				'path'   => '/',
+			] );
+			update_blog_option( $child, 'home', home_url( 'sports/' ) );
+
+			$this->assertFalse( $this->can_purge( 'site' ), 'The site purge includes the mapped child site.' );
+			$this->assertTrue( $this->can_purge( 'url' ), 'Single-URL purges remain available.' );
+
+			grant_super_admin( $admin );
+			try {
+				$this->assertTrue( $this->can_purge( 'site' ), 'Network administrators may purge both sites.' );
+			} finally {
+				revoke_super_admin( $admin );
+			}
+		} finally {
+			restore_current_blog();
+		}
+	}
+
+	public function test_mapped_site_admin_can_purge_its_unshared_host(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		$admin   = self::factory()->user->create();
+		$site_id = self::factory()->blog->create( [
+			'domain'  => get_network()->domain,
+			'path'    => '/mapped/',
+			'user_id' => $admin,
+		] );
+		update_blog_option( $site_id, 'home', 'https://mapped.example.test' );
+
+		$other_site = self::factory()->blog->create( [
+			'domain' => 'mapped.example.test',
+			'path'   => '/elsewhere/',
+		] );
+		update_blog_option( $other_site, 'home', 'https://elsewhere.example.test' );
+
+		switch_to_blog( $site_id );
+		wp_set_current_user( $admin );
+		try {
+			$get_actions = get_class_method_as_public( WPCOM_VIP_Cache_Manager::class, 'get_available_manual_purge_actions_config' );
+			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], array_keys( $get_actions->invoke( $this->cache_manager ) ) );
+		} finally {
+			restore_current_blog();
 		}
 	}
 
@@ -484,6 +556,10 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
 		}
 
+		self::factory()->blog->create( [
+			'domain' => get_network()->domain,
+			'path'   => '/shared-host/',
+		] );
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 		$allow_purge = static fn () => true;
 		add_filter( 'vip_cache_manager_can_purge_cache', $allow_purge );
@@ -653,8 +729,7 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		$this->assertInstanceOf( WP_User::class, $user, 'Current user should be passed to the permission filter.' );
 		$this->assertSame( $user_id, $user->ID, 'Permission filter should receive the current user ID.' );
 		$this->assertSame( 'url', $scope, 'Scope should be passed to the permission filter.' );
-		$expected_scopes = is_multisite() && ! is_subdomain_install() ? [ 'url', null ] : [ 'url', 'site', null ];
-		$this->assertSame( $expected_scopes, array_column( $calls, 2 ), 'Host-wide authorization must run before the permission filter.' );
+		$this->assertSame( [ 'url', 'site', null ], array_column( $calls, 2 ), 'Each scope should reach the filter on an unshared host.' );
 	}
 
 	public function test_render_dashboard_widget_dropdown_only_shows_allowed_scopes() {
