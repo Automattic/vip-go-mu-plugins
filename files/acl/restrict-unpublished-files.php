@@ -521,7 +521,7 @@ function get_companion_index_key( $path ) {
  * @return string
  */
 function get_path_cache_key( $path, $type = 'path' ) {
-	return $type . '_' . md5( $path );
+	return $type . '_' . md5( $path ) . '_' . wp_cache_get_last_changed( CACHE_GROUP );
 }
 
 /**
