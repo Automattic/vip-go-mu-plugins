@@ -171,25 +171,13 @@ function clear_path_cache( $meta_id, $post_id, $meta_key ) {
 		return;
 	}
 
-	// The post ID is 0 when a key is deleted from every post at once. Handle each attachment that has it.
+	require_once __DIR__ . '/restrict-unpublished-files.php';
+
+	// The post ID is 0 when a key is deleted from every post at once.
 	if ( ! $post_id ) {
-		global $wpdb;
-
-		$ids = implode( ',', array_map( 'intval', (array) $meta_id ) );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- integer IDs; reads the rows about to be deleted.
-		$post_ids = $wpdb->get_col( "SELECT DISTINCT post_id FROM $wpdb->postmeta WHERE meta_id IN ($ids) AND post_id > 0" );
-
-		foreach ( array_chunk( $post_ids, 100 ) as $batch ) {
-			_prime_post_caches( $batch, false, true );
-			foreach ( $batch as $id ) {
-				clear_path_cache( $meta_id, (int) $id, $meta_key );
-			}
-		}
-
+		clear_path_cache_after_bulk_delete( (array) $meta_id );
 		return;
 	}
-
-	require_once __DIR__ . '/restrict-unpublished-files.php';
 
 	// Reconcile only after core commits the change and invalidates its metadata cache.
 	if ( ( '_wp_attached_file' === $meta_key || '_wp_attachment_metadata' === $meta_key )
@@ -223,17 +211,63 @@ function clear_path_cache( $meta_id, $post_id, $meta_key ) {
 		}
 	}
 
-	// Every stored main file, and the files derived from it (original, edited copies, sizes and companions).
-	$paths = array_merge( get_post_meta( $post_id, '_wp_attached_file', false ), Restrict_Unpublished_Files\get_attachment_file_paths( $post_id ) );
+	wp_cache_delete_multiple( get_attachment_path_cache_keys( $post_id ), Restrict_Unpublished_Files\CACHE_GROUP );
 
-	foreach ( $paths as $path ) {
-		if ( is_string( $path ) ) {
-			wp_cache_delete( Restrict_Unpublished_Files\get_path_cache_key( $path ), Restrict_Unpublished_Files\CACHE_GROUP );
-			wp_cache_delete( Restrict_Unpublished_Files\get_path_cache_key( $path, 'image' ), Restrict_Unpublished_Files\CACHE_GROUP );
+	purge_restricted_attachment_files( $post_id );
+}
+
+/**
+ * Clear the cached lookups for the files of every attachment in a bulk meta delete, once the meta is deleted.
+ *
+ * Nothing is purged: that's only done for files that are already restricted, which the edge doesn't cache,
+ * and it could use up the request's purge limit.
+ *
+ * @param int[] $meta_ids IDs of the meta about to be deleted.
+ */
+function clear_path_cache_after_bulk_delete( $meta_ids ) {
+	global $wpdb;
+
+	$ids = implode( ',', array_map( 'intval', $meta_ids ) );
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- integer IDs; reads the rows about to be deleted.
+	$post_ids = $wpdb->get_col( "SELECT DISTINCT post_id FROM $wpdb->postmeta WHERE meta_id IN ($ids) AND post_id > 0" );
+	if ( ! $post_ids ) {
+		return;
+	}
+
+	$cache_keys = [];
+	foreach ( array_chunk( $post_ids, 100 ) as $batch ) {
+		update_meta_cache( 'post', $batch );
+		foreach ( $batch as $attachment_id ) {
+			$cache_keys[] = get_attachment_path_cache_keys( $attachment_id );
 		}
 	}
 
-	purge_restricted_attachment_files( $post_id );
+	$clear = static function ( $deleted_meta_ids ) use ( $meta_ids, $cache_keys, &$clear ) {
+		if ( $deleted_meta_ids === $meta_ids ) {
+			remove_action( 'deleted_post_meta', $clear );
+			wp_cache_delete_multiple( array_merge( ...$cache_keys ), Restrict_Unpublished_Files\CACHE_GROUP );
+		}
+	};
+	add_action( 'deleted_post_meta', $clear );
+}
+
+/**
+ * Cache keys of the lookups for an attachment's files.
+ *
+ * @param int $attachment_id Attachment ID.
+ * @return string[]
+ */
+function get_attachment_path_cache_keys( $attachment_id ) {
+	// Every stored main file, and the files derived from it (original, edited copies, sizes and companions).
+	$paths = array_merge( get_post_meta( $attachment_id, '_wp_attached_file', false ), Restrict_Unpublished_Files\get_attachment_file_paths( $attachment_id ) );
+
+	$cache_keys = [];
+	foreach ( array_filter( $paths, 'is_string' ) as $path ) {
+		$cache_keys[] = Restrict_Unpublished_Files\get_path_cache_key( $path );
+		$cache_keys[] = Restrict_Unpublished_Files\get_path_cache_key( $path, 'image' );
+	}
+
+	return $cache_keys;
 }
 
 /**
