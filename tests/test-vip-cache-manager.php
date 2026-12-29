@@ -407,7 +407,13 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 				'path'   => '/news/sports/',
 			] );
 			$this->assertSame( 'https://sports.example.test', get_home_url( $child ) );
-			$this->assertFalse( $this->can_purge( 'site' ), 'The purge includes the registered child route even when its home points elsewhere.' );
+			$fake_sites = $this->simulate_large_network( ... );
+			add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
+			try {
+				$this->assertFalse( $this->can_purge( 'site' ), 'On a large network, the registered child route still blocks the purge even when its home points elsewhere.' );
+			} finally {
+				remove_filter( 'sites_pre_query', $fake_sites, 10 );
+			}
 			$this->assertTrue( $this->can_purge( 'url' ), 'Single-URL purges remain available.' );
 
 			grant_super_admin( $admin );
@@ -472,33 +478,39 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		return $matches[1];
 	}
 
-	public function test_dashboard_blocks_broad_purges_when_the_route_scan_is_incomplete(): void {
+	public function test_large_network_allows_broad_purges_on_an_unshared_registered_host(): void {
 		if ( ! is_multisite() ) {
 			$this->markTestSkipped( 'Requires multisite.' );
 		}
 
-		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+		$admin   = self::factory()->user->create();
+		$site_id = self::factory()->blog->create( [
+			'domain'  => 'isolated.example.test',
+			'path'    => '/',
+			'user_id' => $admin,
+		] );
 
 		$fake_sites = $this->simulate_large_network( ... );
-
+		switch_to_blog( $site_id );
+		wp_set_current_user( $admin );
 		add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
 		try {
-			$html     = $this->render_purge_dashboard();
+			$html = $this->render_purge_dashboard();
+			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], $this->get_rendered_purge_actions( $html ) );
+			$this->assertStringNotContainsString( 'Some purge actions are unavailable', $html );
+
 			$response = $this->dispatch_purge_ajax( 'wp_ajax_vip_cache_manager_dashboard_purge', [
 				'nonce'        => wp_create_nonce( 'vip_cache_manager_dashboard_purge' ),
 				'purge_action' => 'site',
 			] );
+
+			$this->assertTrue( $response['success'] );
+			$ban_urls = get_class_property_as_public( WPCOM_VIP_Cache_Manager::class, 'ban_urls' );
+			$this->assertSame( [ 'http://isolated.example.test/' ], $ban_urls->getValue( $this->cache_manager ) );
 		} finally {
 			remove_filter( 'sites_pre_query', $fake_sites, 10 );
+			restore_current_blog();
 		}
-
-		$this->assertStringContainsString( 'value="url"', $html );
-		$this->assertStringNotContainsString( 'value="site"', $html );
-		$this->assertStringNotContainsString( 'value="origin"', $html );
-		$this->assertStringContainsString( 'Some purge actions are unavailable', $html );
-		$this->assertFalse( $response['success'] );
-		$this->assertSame( [ 'message' => 'Unauthorized.' ], $response['data'] );
-		$this->assertEmpty( $this->cache_manager->get_queued_purge_urls() );
 	}
 
 	private function simulate_large_network( $results, $query ) {

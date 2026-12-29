@@ -1578,12 +1578,14 @@ class WPCOM_VIP_Cache_Manager {
 		];
 		$host      = strtolower( $home['host'] );
 		$prefix    = trailingslashit( $home['path'] ?? '/' );
-		foreach ( $this->get_other_site_paths( $host, true ) as $other_path ) {
+		// Host-wide checks need only one registered match; prefix checks must
+		// account for every registered path on this host.
+		$registered_limit = $check_site_prefix ? 0 : 1;
+		foreach ( $this->get_other_site_paths( $host, $registered_limit ) as $other_path ) {
 			if ( null === $other_path ) {
-				return [
-					'host' => true,
-					'site' => true,
-				];
+				// On large networks, rely on registered routes. A home URL option
+				// alone does not add an edge route.
+				break;
 			}
 
 			$conflicts['host'] = true;
@@ -1602,7 +1604,7 @@ class WPCOM_VIP_Cache_Manager {
 		return $conflicts;
 	}
 
-	private function get_other_site_paths( string $host, bool $include_registered_paths = false ): Generator {
+	private function get_other_site_paths( string $host, ?int $registered_limit = null ): Generator {
 		$scan_limit = 100;
 		$query_args = [
 			'site__not_in'           => [ get_current_blog_id() ],
@@ -1612,14 +1614,17 @@ class WPCOM_VIP_Cache_Manager {
 
 		// Registered routes may still serve traffic when their home URLs differ.
 		// Check them first so known conflicts need no home URL lookups.
-		if ( $include_registered_paths ) {
-			foreach ( get_sites( [ 'domain' => $host ] + $query_args ) as $site ) {
+		if ( null !== $registered_limit ) {
+			foreach ( get_sites( [
+				'domain' => $host,
+				'number' => $registered_limit,
+			] + $query_args ) as $site ) {
 				yield trailingslashit( $site->path );
 			}
 		}
 
-		// A mapped home can be on any registered domain. A partial list cannot
-		// prove isolation, and switching through an entire large network is too costly.
+		// A mapped home can be on any registered domain. Report an incomplete
+		// scan rather than switching through an entire large network.
 		$other_site_ids = get_sites( [ 'fields' => 'ids' ] + $query_args );
 		if ( count( $other_site_ids ) > $scan_limit ) {
 			yield null;
