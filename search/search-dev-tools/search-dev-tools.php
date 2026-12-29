@@ -63,9 +63,15 @@ function register_rest_routes() {
  * REST API wrapper to query the ES
  *
  * @param \WP_REST_Request $request
- * @return void
+ * @return \WP_REST_Response|\WP_Error
  */
 function rest_callback( \WP_REST_Request $request ) {
+	// WordPress validates arguments before checking the route permission. Only check index
+	// permissions here, once the caller is authorized to use Dev Tools.
+	$index_error = validate_query_body_indexes( $request['query'] );
+	if ( is_wp_error( $index_error ) ) {
+		return $index_error;
+	}
 
 	$ep     = \ElasticPress\Elasticsearch::factory();
 	$result = $ep->remote_request(
@@ -143,6 +149,130 @@ function rest_endpoint_query_validate_callback( $value, $request, $param ) {
 }
 
 /**
+ * Check the decoded body before forwarding the original JSON (including exact numeric literals).
+ *
+ * @param mixed $body Raw search body.
+ * @return \WP_Error|null Error if the body is not allowed.
+ */
+function validate_query_body_indexes( $body ): ?\WP_Error {
+	$query = is_string( $body ) ? json_decode( $body ) : null;
+	if ( ! is_object( $query ) ) {
+		return new \WP_Error( 'rest_invalid_param', 'query must be a JSON object', [ 'status' => 400 ] );
+	}
+
+	// In valid JSON, every colon outside a string separates a member name from its value.
+	// PHP collapses duplicate names when decoding; reject any body the walk would only see in part.
+	$original_members = preg_match_all( '~"(?:[^"\\\\]++|\\\\.)*+"(*SKIP)(*F)|:~s', $body );
+	$decoded_members  = count_query_body_members( $query );
+	if ( $original_members !== $decoded_members ) {
+		return new \WP_Error( 'rest_invalid_param', 'query must not contain duplicate object keys', [ 'status' => 400 ] );
+	}
+
+	$index_pattern   = search_index_name_pattern();
+	$allowed_indexes = [];
+	foreach ( query_body_index_references( $query ) as $index ) {
+		if ( ! is_string( $index ) || ! preg_match( "#^$index_pattern$#D", $index ) || ( ! isset( $allowed_indexes[ $index ] ) && ! can_search_index( $index ) ) ) {
+			return new \WP_Error(
+				'rest_forbidden_query_index',
+				'The query contains an index reference that is not allowed or an encoded query.',
+				[ 'status' => 403 ]
+			);
+		}
+		$allowed_indexes[ $index ] = true;
+	}
+
+	return null;
+}
+
+/**
+ * Count JSON object members, including members inside nested arrays.
+ *
+ * @param array|object $node Part of the decoded search body.
+ * @return int
+ */
+function count_query_body_members( $node ): int {
+	$count = is_object( $node ) ? count( (array) $node ) : 0;
+	foreach ( $node as $value ) {
+		if ( is_object( $value ) || is_array( $value ) ) {
+			$count += count_query_body_members( $value );
+		}
+	}
+
+	return $count;
+}
+
+/**
+ * Find secondary reads in Elasticsearch 7/8 search bodies. Queries can also be nested in
+ * aggregations, rescorers and filters, so inspect objects and arrays throughout the body.
+ * This is defense in depth, not a substitute for backend authorization of secondary reads.
+ *
+ * @param array|object $node Part of the decoded search body.
+ * @return \Generator References, or null when the target can't be established from the JSON.
+ */
+function query_body_index_references( $node ): \Generator {
+	foreach ( $node as $name => $value ) {
+		if ( is_object( $value ) ) {
+			switch ( $name ) {
+				case 'terms':
+					foreach ( $value as $lookup ) {
+						// A terms lookup requires both an id and path. Do not confuse it with
+						// options or metadata on an aggregation named "terms".
+						if ( is_object( $lookup ) && isset( $lookup->id, $lookup->path ) ) {
+							yield $lookup->index ?? null;
+						}
+					}
+					break;
+
+				case 'more_like_this':
+					foreach ( [ $value->like ?? [], $value->unlike ?? [] ] as $items ) {
+						foreach ( is_array( $items ) ? $items : [ $items ] as $item ) {
+							if ( is_object( $item ) && property_exists( $item, '_index' ) ) {
+								yield $item->_index;
+							}
+						}
+					}
+					break;
+
+				case 'geo_shape':
+				case 'shape':
+					foreach ( $value as $field ) {
+						if ( isset( $field->indexed_shape ) ) {
+							// Without an explicit index, Elasticsearch looks up the shape in `shapes`.
+							yield $field->indexed_shape->index ?? null;
+						}
+					}
+					break;
+
+				case 'percolate':
+					if ( property_exists( $value, 'index' ) ) {
+						yield $value->index;
+					}
+					break;
+
+				case 'runtime_mappings':
+					foreach ( $value as $field ) {
+						if ( 'lookup' === ( $field->type ?? null ) ) {
+							yield $field->target_index ?? null;
+						}
+					}
+					break;
+
+				case 'wrapper':
+					// The nested query is encoded and not visible to the JSON walk.
+					if ( is_string( $value->query ?? null ) ) {
+						yield null;
+					}
+					break;
+			}
+		}
+
+		if ( is_object( $value ) || is_array( $value ) ) {
+			yield from query_body_index_references( $value );
+		}
+	}
+}
+
+/**
  * Validate the request URL - we should only allow search URLs.
  *
  * @param mixed $value
@@ -157,6 +287,15 @@ function rest_endpoint_url_validate_callback( $value, $request, $param ) {
 }
 
 /**
+ * Pattern for one literal index name in this environment, without anchors or delimiters.
+ *
+ * @return string
+ */
+function search_index_name_pattern(): string {
+	return 'vip-' . preg_quote( (string) FILES_CLIENT_SITE_ID, '#' ) . '-[a-z0-9_-]+';
+}
+
+/**
  * Get the comma-separated index names from a URL whose path is exactly `/{index}[,{index}...]/_search`
  * with every index one the current user may search, or null for any other URL (e.g. with dot segments).
  *
@@ -164,7 +303,7 @@ function rest_endpoint_url_validate_callback( $value, $request, $param ) {
  * @return string|null
  */
 function get_search_url_indexes( $url ): ?string {
-	$index = 'vip-' . preg_quote( (string) FILES_CLIENT_SITE_ID, '#' ) . '-[a-z0-9_-]+';
+	$index = search_index_name_pattern();
 	$path  = is_string( $url ) ? wp_parse_url( $url, PHP_URL_PATH ) : null;
 
 	if ( ! is_string( $path ) || ! preg_match( "#^/($index(?:,$index)*)/_search$#D", $path, $matches ) ) {
