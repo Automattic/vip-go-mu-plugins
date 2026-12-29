@@ -492,6 +492,327 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 		$this->assertEquals( $expected_file_visibility, check_file_visibility( false, '2021/01/' . $filename ) );
 	}
 
+	public function get_data__check_file_visibility__media_companions() {
+		return [
+			'HEIC source' => [ 'converted.jpg', 'source_image', 'camera.heic' ],
+			'MP4 video'   => [ 'animation.gif', 'animated_video', 'converted.mp4' ],
+			'WebM video'  => [ 'animation.gif', 'animated_video', 'converted.webm' ],
+			'JPEG poster' => [ 'animation.gif', 'animated_video_poster', 'poster.jpg' ],
+			'PNG poster'  => [ 'animation.gif', 'animated_video_poster', 'poster.png' ],
+			'JXL source'  => [ 'converted.jpg', 'source_image', 'camera.jxl' ],
+		];
+	}
+
+	/**
+	 * @dataProvider get_data__check_file_visibility__media_companions
+	 */
+	public function test__check_file_visibility__media_companions_follow_parent_status( $main_filename, $metadata_key, $companion_filename ) {
+		$parent_id     = $this->factory()->post->create( [ 'post_status' => 'draft' ] );
+		$main_path     = '2021/01/' . $main_filename;
+		$companion     = '2021/01/' . $companion_filename;
+		$attachment_id = $this->create_attachment( $main_path, $parent_id );
+
+		wp_update_attachment_metadata( $attachment_id, [
+			'file'        => $main_path,
+			$metadata_key => $companion_filename,
+		] );
+
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_DENIED, check_file_visibility( false, $companion ) );
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, '2021/02/' . $companion_filename ) );
+
+		wp_update_post( [
+			'ID'          => $parent_id,
+			'post_status' => 'publish',
+		] );
+
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $companion ) );
+	}
+
+	public function test__check_file_visibility__ignores_unrelated_metadata_in_same_directory() {
+		$parent_id     = $this->factory()->post->create( [ 'post_status' => 'draft' ] );
+		$attachment_id = $this->create_attachment( '2021/01/same-directory.gif', $parent_id );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'unrelated' => 'unlisted.mp4' ] );
+
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, '2021/01/unlisted.mp4' ) );
+	}
+
+	public function test__check_file_visibility__companion_cache_follows_metadata_changes() {
+		$parent_id     = $this->factory()->post->create( [ 'post_status' => 'draft' ] );
+		$attachment_id = $this->create_attachment( '2021/01/late-companion.gif', $parent_id );
+		$path          = '2021/01/late-video.mp4';
+
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $path ) );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'late-video.mp4' ] );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, get_companion_index_key( $path ) ) );
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_DENIED, check_file_visibility( false, $path ) );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'replacement-video.mp4' ] );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, get_companion_index_key( $path ) ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, get_companion_index_key( '2021/01/replacement-video.mp4' ) ) );
+		$this->assertSame( \Automattic\VIP\Files\Acl\FILE_IS_PUBLIC, check_file_visibility( false, $path ) );
+	}
+
+	public function test__companion_index__retains_effective_path_after_deleting_duplicate_metadata() {
+		$attachment_id = $this->create_attachment( '2021/01/duplicate.gif' );
+		$metadata      = [ 'animated_video' => 'duplicate.mp4' ];
+		$index_key     = get_companion_index_key( '2021/01/duplicate.mp4' );
+
+		wp_update_attachment_metadata( $attachment_id, $metadata );
+		$duplicate_id = add_post_meta( $attachment_id, '_wp_attachment_metadata', $metadata );
+		$this->assertTrue( delete_metadata_by_mid( 'post', $duplicate_id ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $index_key ) );
+
+		$this->assertTrue( delete_post_meta( $attachment_id, '_wp_attachment_metadata' ) );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, $index_key ) );
+	}
+
+	public function test__get_attachment_file_paths__normalizes_legacy_companion_basename_without_indexing_it() {
+		$attachment_id = $this->create_attachment( '2021/01/legacy.gif' );
+		$path          = '2021/01/legacy-poster.jpg';
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video_poster' => 'old-directory/legacy-poster.jpg' ] );
+
+		$this->assertSame( [ '2021/01/legacy.gif', $path ], get_attachment_file_paths( $attachment_id ) );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, get_companion_index_key( $path ) ) );
+	}
+
+	public function test__get_attachment_id_from_file_path__prefers_oldest_companion_claim_even_if_unindexed() {
+		$oldest_id = $this->create_attachment( '2021/01/first.gif' );
+		$newest_id = $this->create_attachment( '2021/01/second.gif' );
+		$metadata  = [ 'animated_video' => 'shared.mp4' ];
+		$path      = '2021/01/shared.mp4';
+		$index_key = get_companion_index_key( $path );
+
+		wp_update_attachment_metadata( $oldest_id, $metadata );
+		delete_post_meta( $oldest_id, $index_key );
+		wp_update_attachment_metadata( $newest_id, $metadata );
+		$this->assertTrue( metadata_exists( 'post', $newest_id, $index_key ) );
+
+		$this->assertSame( $oldest_id, get_attachment_id_from_file_path( $path ) );
+	}
+
+	public function test__get_attachment_id_from_file_path__indexes_legacy_companion_on_lookup() {
+		$attachment_id = $this->create_attachment( '2021/01/legacy-animation.gif' );
+		$path          = '2021/01/legacy-companion.mp4';
+		$index_key     = get_companion_index_key( $path );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'legacy-companion.mp4' ] );
+		// Model a pre-index upload without disabling metadata hooks for the rest of the test.
+		delete_post_meta( $attachment_id, $index_key );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, $index_key ) );
+
+		$this->assertSame( $attachment_id, get_attachment_id_from_file_path( $path ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $index_key ) );
+	}
+
+	public function test__companion_lookup__indexes_the_directory_once_for_distinct_paths() {
+		$first_id    = $this->create_attachment( 'directory-index/first.gif' );
+		$second_id   = $this->create_attachment( 'directory-index/second.gif' );
+		$first_path  = 'directory-index/first-video.mp4';
+		$second_path = 'directory-index/second-video.mp4';
+		$second_key  = get_companion_index_key( $second_path );
+
+		wp_update_attachment_metadata( $first_id, [ 'animated_video' => 'first-video.mp4' ] );
+		wp_update_attachment_metadata( $second_id, [ 'animated_video' => 'second-video.mp4' ] );
+		delete_post_meta( $first_id, get_companion_index_key( $first_path ) );
+		delete_post_meta( $second_id, $second_key );
+		$this->assertFalse( metadata_exists( 'post', $second_id, $second_key ) );
+
+		$this->assertSame( $first_id, get_attachment_id_from_companion_path( $first_path ) );
+		$this->assertTrue( metadata_exists( 'post', $second_id, $second_key ) );
+
+		// Inspect query shape only during uncached lookups; neither may scan attachment metadata.
+		$scans       = 0;
+		$count_scans = static function ( $query ) use ( &$scans ) {
+			if ( str_contains( $query, 'STRAIGHT_JOIN' ) && str_contains( $query, "metadata.meta_key = '_wp_attachment_metadata'" ) ) {
+				++$scans;
+			}
+			return $query;
+		};
+
+		add_filter( 'query', $count_scans );
+		try {
+			$this->assertSame( $second_id, get_attachment_id_from_companion_path( $second_path ) );
+			$this->assertSame( 0, get_attachment_id_from_companion_path( 'directory-index/missing.mp4' ) );
+		} finally {
+			remove_filter( 'query', $count_scans );
+		}
+		$this->assertSame( 0, $scans );
+	}
+
+	public function test__companion_lookup__rebuilds_after_a_metadata_hook_cannot_index() {
+		$attachment_id = $this->create_attachment( 'directory-index-retry/image.gif' );
+		$path          = 'directory-index-retry/late-video.mp4';
+		$video_key     = get_companion_index_key( $path );
+		$poster_key    = get_companion_index_key( 'directory-index-retry/late-poster.jpg' );
+
+		$this->assertSame( 0, get_attachment_id_from_companion_path( $path ) );
+
+		// Fail only the index writes, leaving the attachment metadata write intact.
+		$fail_index_write = static fn ( $check, $id, $key ) => in_array( $key, [ $video_key, $poster_key ], true ) ? false : $check;
+		add_filter( 'add_post_metadata', $fail_index_write, 10, 3 );
+		try {
+			wp_update_attachment_metadata( $attachment_id, [
+				'animated_video'        => 'late-video.mp4',
+				'animated_video_poster' => 'late-poster.jpg',
+			] );
+		} finally {
+			remove_filter( 'add_post_metadata', $fail_index_write );
+		}
+
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, $video_key ) );
+		$this->assertFalse( metadata_exists( 'post', $attachment_id, $poster_key ) );
+		$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $path ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $video_key ) );
+		// The per-path fallback would not have indexed the unrequested poster.
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $poster_key ) );
+	}
+
+	public function test__companion_lookup__falls_back_when_a_complete_index_read_fails() {
+		global $wpdb;
+
+		$attachment_id = $this->create_attachment( 'directory-index-read-error/image.gif' );
+		$path          = 'directory-index-read-error/video.mp4';
+		$index_key     = get_companion_index_key( $path );
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'video.mp4' ] );
+		$this->assertSame( 0, get_attachment_id_from_companion_path( 'directory-index-read-error/missing.mp4' ) );
+		$this->assertTrue( metadata_exists( 'post', $attachment_id, $index_key ) );
+
+		// Fail only the indexed lookup; let the legacy query read real metadata.
+		$index_query     = $wpdb->prepare( "SELECT post_id FROM $wpdb->postmeta WHERE meta_key = %s", $index_key );
+		$read_failed     = false;
+		$fail_index_read = static function ( $query ) use ( $index_query, &$read_failed ) {
+			if ( $index_query === $query ) {
+				$read_failed = true;
+				return 'SELECT vip_test_missing_index_column';
+			}
+			return $query;
+		};
+
+		$suppress_errors = $wpdb->suppress_errors();
+		add_filter( 'query', $fail_index_read );
+		try {
+			$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $path ) );
+		} finally {
+			remove_filter( 'query', $fail_index_read );
+			$wpdb->suppress_errors( $suppress_errors );
+		}
+		$this->assertTrue( $read_failed );
+	}
+
+	public function test__companion_lookup__uses_path_fallback_while_directory_scan_is_locked() {
+		$dir           = 'directory-index-locked/';
+		$attachment_id = $this->create_attachment( $dir . 'image.gif' );
+		$video_path    = $dir . 'video.mp4';
+		$poster_key    = get_companion_index_key( $dir . 'poster.jpg' );
+
+		wp_update_attachment_metadata( $attachment_id, [
+			'animated_video'        => 'video.mp4',
+			'animated_video_poster' => 'poster.jpg',
+		] );
+		delete_post_meta( $attachment_id, get_companion_index_key( $video_path ) );
+		delete_post_meta( $attachment_id, $poster_key );
+
+		// Seed the cache state of a scan held by another request without depending on timing.
+		$directory_key = get_companion_directory_cache_key( $dir );
+		$scan_key      = 'companion-directory-scan-locked-test';
+		wp_cache_set( $directory_key, 'locked-test', CACHE_GROUP );
+		wp_cache_set( $scan_key, 1, CACHE_GROUP );
+		try {
+			$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $video_path ) );
+			$this->assertFalse( metadata_exists( 'post', $attachment_id, $poster_key ) );
+		} finally {
+			wp_cache_delete( $scan_key, CACHE_GROUP );
+			wp_cache_delete( $directory_key, CACHE_GROUP );
+		}
+	}
+
+	public function test__companion_lookup__does_not_complete_an_invalidated_scan() {
+		$dir           = 'directory-index-invalidated/';
+		$attachment_id = $this->create_attachment( $dir . 'image.gif' );
+		$path          = $dir . 'video.mp4';
+		$directory_key = get_companion_directory_cache_key( $dir );
+		$generation    = 'invalidated-test';
+		$complete_key  = 'companion-directory-complete-' . $generation;
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'video.mp4' ] );
+		delete_post_meta( $attachment_id, get_companion_index_key( $path ) );
+		wp_cache_set( $directory_key, $generation, CACHE_GROUP );
+
+		// Simulate a writer invalidating this generation while the directory query is in flight.
+		$invalidate_scan = static function ( $query ) use ( $path ) {
+			if ( str_starts_with( $query, 'SELECT DISTINCT attached.post_id' ) ) {
+				invalidate_companion_directory_index( $path );
+			}
+			return $query;
+		};
+
+		add_filter( 'query', $invalidate_scan );
+		try {
+			$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $path ) );
+			$this->assertFalse( wp_cache_get( $directory_key, CACHE_GROUP ) );
+			$this->assertFalse( wp_cache_get( $complete_key, CACHE_GROUP ) );
+		} finally {
+			remove_filter( 'query', $invalidate_scan );
+			wp_cache_delete( $directory_key, CACHE_GROUP );
+			wp_cache_delete( $complete_key, CACHE_GROUP );
+			wp_cache_delete( 'companion-directory-scan-' . $generation, CACHE_GROUP );
+		}
+	}
+
+	public function test__companion_lookup__uses_path_fallback_after_directory_scan_fails() {
+		global $wpdb;
+
+		$dir           = 'directory-index-scan-error/';
+		$attachment_id = $this->create_attachment( $dir . 'image.gif' );
+		$path          = $dir . 'video.mp4';
+		$directory_key = get_companion_directory_cache_key( $dir );
+		$generation    = 'scan-error-test';
+		$complete_key  = 'companion-directory-complete-' . $generation;
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video' => 'video.mp4' ] );
+		delete_post_meta( $attachment_id, get_companion_index_key( $path ) );
+		wp_cache_set( $directory_key, $generation, CACHE_GROUP );
+
+		// Fail only the directory query; the per-path query still reads real metadata.
+		$fail_scan = static function ( $query ) {
+			if ( str_starts_with( $query, 'SELECT DISTINCT attached.post_id' ) ) {
+				return 'SELECT vip_test_missing_directory_column';
+			}
+			return $query;
+		};
+
+		$suppress_errors = $wpdb->suppress_errors();
+		add_filter( 'query', $fail_scan );
+		try {
+			$this->assertSame( $attachment_id, get_attachment_id_from_companion_path( $path ) );
+			$this->assertFalse( wp_cache_get( $complete_key, CACHE_GROUP ) );
+		} finally {
+			remove_filter( 'query', $fail_scan );
+			$wpdb->suppress_errors( $suppress_errors );
+			wp_cache_delete( $directory_key, CACHE_GROUP );
+			wp_cache_delete( $complete_key, CACHE_GROUP );
+			wp_cache_delete( 'companion-directory-scan-' . $generation, CACHE_GROUP );
+		}
+	}
+
+	public function test__attachment_path_lookup__exact_companion_precedes_case_variant_main_file() {
+		$attachment_id = $this->create_attachment( '2021/01/case-animation.gif' );
+		$variant_path  = '2021/01/Case-Poster.jpg';
+		$variant_id    = $this->create_attachment( $variant_path );
+		$path          = '2021/01/case-poster.jpg';
+
+		wp_update_attachment_metadata( $attachment_id, [ 'animated_video_poster' => 'case-poster.jpg' ] );
+
+		$this->assertSame( $attachment_id, get_attachment_id_from_image_path( $path ) );
+		$this->assertSame( $attachment_id, get_attachment_id_from_file_path( $path ) );
+		$this->assertSame( $variant_id, (int) get_attachment_id_from_image_path( $variant_path ) );
+		$this->assertSame( $variant_id, (int) get_attachment_id_from_file_path( $variant_path ) );
+	}
+
 	public function test__check_file_visibility__derived_file_added_after_cached_lookup() {
 		$file_path     = '2021/01/late-300x200.jpg';
 		$attachment_id = $this->create_attachment( '2021/01/late.jpg', $this->factory()->post->create( [ 'post_status' => 'draft' ] ) );
@@ -594,5 +915,24 @@ class VIP_Files_Acl_Restrict_Unpublished_Files_Test extends WP_UnitTestCase {
 		do_action( 'wpcom_vip_cache_pre_execute_purges', $cache_manager->get_queued_purge_urls() );
 
 		$this->assertContains( trailingslashit( dirname( wp_get_attachment_url( $attachment_id ) ) ) . 'listed-later.jpg', $cache_manager->get_queued_purge_urls() );
+	}
+
+	public function test__purge_restricted_attachment_files__companions_listed_later() {
+		$parent_id     = $this->factory()->post->create( [ 'post_status' => 'draft' ] );
+		$attachment_id = $this->create_attachment( '2021/01/purge-companions.gif', $parent_id );
+		$cache_manager = $this->hook_restricted_attachment_purges();
+
+		wp_update_attachment_metadata( $attachment_id, [
+			'source_image'          => 'purge-source.heic',
+			'animated_video'        => 'purge-video.mp4',
+			'animated_video_poster' => 'purge-poster.jpg',
+		] );
+		do_action( 'wpcom_vip_cache_pre_execute_purges', $cache_manager->get_queued_purge_urls() );
+
+		$upload_url = trailingslashit( dirname( wp_get_attachment_url( $attachment_id ) ) );
+		$purge_urls = $cache_manager->get_queued_purge_urls();
+		$this->assertContains( $upload_url . 'purge-source.heic', $purge_urls );
+		$this->assertContains( $upload_url . 'purge-video.mp4', $purge_urls );
+		$this->assertContains( $upload_url . 'purge-poster.jpg', $purge_urls );
 	}
 }

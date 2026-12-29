@@ -143,7 +143,9 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 
 		$this->assertFalse( $strategy->has_pending_metadata(), 'Should have no pending metadata initially' );
 
-		$result = Two_Factor_SMS::get_instance()->generate_and_send_token( $user );
+		$send_started_at = time();
+		$result          = Two_Factor_SMS::get_instance()->generate_and_send_token( $user );
+		$send_ended_at   = time();
 
 		// Assert no error was returned (method returns null on success)
 		$this->assertNull( $result );
@@ -155,20 +157,21 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 		$this->assertEquals( '+1234567890', $request_body['To'] );
 		$this->assertMatchesRegularExpression( '/\d{8} is your Test Blog verification code\.\n\n@example\.org #\d{8}/', $request_body['Body'] );
 
-		// Verify that the token was stored in user meta (hashed)
 		$stored_token = get_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, true );
-		$this->assertNotEmpty( $stored_token );
-
-		// The stored token should be a hash, not the plain text
-		$this->assertEquals( 32, strlen( $stored_token ) );
+		$this->assertMatchesRegularExpression( '/^\d+:[^:]+:[a-f0-9]{32}$/D', $stored_token );
+		[ $issued_at, $issuance_id, $stored_hash ] = explode( ':', $stored_token, 3 );
+		$this->assertTrue( wp_is_uuid( $issuance_id, 4 ) );
+		$this->assertGreaterThanOrEqual( $send_started_at, (int) $issued_at );
+		$this->assertLessThanOrEqual( $send_ended_at, (int) $issued_at );
 		$this->assertTrue( $strategy->has_pending_metadata() );
 		preg_match( '/^(\d{8}) is your/', $request_body['Body'], $matches );
-		$this->assertSame( wp_hash( '+1234567890:' . $matches[1] ), $stored_token );
+		$this->assertSame( wp_hash( '+1234567890:' . $matches[1] ), $stored_hash );
 
 		// Validating the sent code makes no further HTTP request (mock_http_request fails on unexpected ones).
 		$_REQUEST['two-factor-sms-code'] = $matches[1];
 		$this->assertTrue( Two_Factor_SMS::get_instance()->validate_authentication( $user ) );
 		$this->assertFalse( $strategy->has_pending_metadata() );
+		$this->assertFalse( Two_Factor_SMS::get_instance()->validate_authentication( $user ), 'A consumed code cannot be used again' );
 	}
 
 	public function data_sms_api_send_failures(): array {
@@ -200,6 +203,22 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 		$this->assertFalse( $strategy->has_pending_metadata() );
 	}
 
+	public function test_send_limit_refuses_codes_without_using_up_the_shared_limits(): void {
+		$user = $this->setup_user_with_phone( '+1234567890' );
+		update_user_meta( $user->ID, Two_Factor_SMS::SMS_CONFIGURED_META_KEY, '0' );
+
+		// Five codes are allowed per user, and the next one is refused.
+		foreach ( [ 1, 2, 3, 4, 5, 5 ] as $expected_sent ) {
+			$this->add_http_response_mock( self::SMS_API_URL, http_response( 201, wp_json_encode( [ 'status' => 'queued' ] ) ) );
+			$result = Two_Factor_SMS::get_instance()->generate_and_send_token( $user );
+			$this->assertCount( $expected_sent, $this->http_requests );
+		}
+
+		$this->assertWPError( $result );
+		$this->assertSame( 5, wp_cache_get( 'sms_number:1234567890', CACHE_GROUP_LOGIN_LIMIT ) );
+		$this->assertSame( 5, wp_cache_get( 'sms_site', CACHE_GROUP_LOGIN_LIMIT ) );
+	}
+
 	public function data_authentication_page_send_result(): array {
 		return [
 			'code sent'     => [ http_response( 201, wp_json_encode( [ 'status' => 'queued' ] ) ), 'A verification code has been sent' ],
@@ -225,25 +244,113 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 	public function test_twilio_sms_api_validate_authentication_failure_invalid_code(): void {
 		$user = $this->setup_user_with_phone( '+1234567890' );
 
-		// Simulate a token being stored with a different code
-		update_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, wp_hash( '22334455' ) );
+		$token = ( time() - 9 * MINUTE_IN_SECONDS ) . ':' . wp_generate_uuid4() . ':' . wp_hash( '+1234567890:22334455' );
+		update_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, $token );
 
-		// Set up $_REQUEST with incorrect code
-		$_REQUEST['two-factor-sms-code'] = '87654321'; // Different from stored code
+		$_REQUEST['two-factor-sms-code'] = '87654321';
+		$this->assertFalse( Two_Factor_SMS::get_instance()->validate_authentication( $user ) );
+		$this->assertSame( $token, get_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, true ), 'A wrong code must not consume a fresh token' );
 
-		$strategy = Two_Factor_SMS::get_instance()->get_sms_strategy( $user->ID );
+		$_REQUEST['two-factor-sms-code'] = '22334455';
+		$this->assertTrue( Two_Factor_SMS::get_instance()->validate_authentication( $user ) );
+	}
 
-		// Verify has pending metadata initially (token is stored)
-		$this->assertTrue( $strategy->has_pending_metadata(), 'Should have pending metadata initially (token stored)' );
+	public function data_sms_api_unusable_token_timestamps(): array {
+		return [
+			'issued in the future' => [ 600 ],
+			'legacy bare hash'     => [ null ],
+			'malformed timestamp'  => [ 'invalid' ],
+		];
+	}
 
-		$result = Two_Factor_SMS::get_instance()->validate_authentication( $user );
+	/**
+	 * @dataProvider data_sms_api_unusable_token_timestamps
+	 */
+	public function test_twilio_sms_api_rejects_unusable_token_timestamps( int|string|null $timestamp ): void {
+		$user = $this->setup_user_with_phone( '+1234567890' );
+		$hash = wp_hash( '+1234567890:22334455' );
+		if ( is_int( $timestamp ) ) {
+			$timestamp += time();
+		}
+		$token = null === $timestamp ? $hash : $timestamp . ':' . wp_generate_uuid4() . ':' . $hash;
+		update_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, $token );
 
-		// Assert authentication failed
-		$this->assertFalse( $result );
+		$_REQUEST['two-factor-sms-code'] = '22334455';
+		$this->assertFalse( Two_Factor_SMS::get_instance()->validate_authentication( $user ) );
+		$this->assertFalse( metadata_exists( 'user', $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY ) );
+	}
 
-		// Verify that the token was NOT cleaned up (since validation failed)
-		$this->assertNotEmpty( get_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, true ), 'Token should remain for retry' );
+	public function test_twilio_sms_api_expires_codes_at_600_seconds(): void {
+		$user     = $this->setup_user_with_phone( '+1234567890' );
+		$strategy = new class( $user->ID, '+1234567890' ) extends Two_Factor_Twilio_SMS_API {
+			protected function current_timestamp(): int {
+				return 1_700_000_600;
+			}
+		};
+		$hash     = wp_hash( '+1234567890:22334455' );
+
+		update_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, '1700000001:' . wp_generate_uuid4() . ':' . $hash );
 		$this->assertTrue( $strategy->has_pending_metadata() );
+		$this->assertTrue( $strategy->verify_code( '22334455' ), 'A code is still valid at 599 seconds' );
+
+		update_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, '1700000000:' . wp_generate_uuid4() . ':' . $hash );
+		$this->assertFalse( $strategy->has_pending_metadata() );
+		$this->assertFalse( $strategy->verify_code( '22334455' ), 'A code expires at 600 seconds' );
+	}
+
+	public function data_sms_api_issuer_clock_skew(): array {
+		return [
+			'at the tolerance'     => [ 1_700_000_030, true ],
+			'beyond the tolerance' => [ 1_700_000_031, false ],
+		];
+	}
+
+	/**
+	 * @dataProvider data_sms_api_issuer_clock_skew
+	 */
+	public function test_twilio_sms_api_limits_issuer_clock_skew( int $issued_at, bool $expected_valid ): void {
+		$user     = $this->setup_user_with_phone( '+1234567890' );
+		$strategy = new class( $user->ID, '+1234567890' ) extends Two_Factor_Twilio_SMS_API {
+			protected function current_timestamp(): int {
+				return 1_700_000_000;
+			}
+		};
+		$key      = Two_Factor_Twilio_SMS_API::TOKEN_META_KEY;
+		$hash     = wp_hash( '+1234567890:22334455' );
+		$token    = $issued_at . ':12345678-1234-4abc-8def-123456789abc:' . $hash;
+		update_user_meta( $user->ID, $key, $token );
+
+		$this->assertSame( $expected_valid, $strategy->has_pending_metadata() );
+		$this->assertSame( $expected_valid, $strategy->verify_code( '22334455' ) );
+		$this->assertFalse( metadata_exists( 'user', $user->ID, $key ) );
+	}
+
+	public function test_twilio_sms_api_does_not_consume_a_token_replaced_during_verification(): void {
+		global $wpdb;
+
+		$user      = $this->setup_user_with_phone( '+1234567890' );
+		$strategy  = new Two_Factor_Twilio_SMS_API( $user->ID, '+1234567890' );
+		$key       = Two_Factor_Twilio_SMS_API::TOKEN_META_KEY;
+		$issued_at = time();
+		update_user_meta( $user->ID, $key, $issued_at . ':' . wp_generate_uuid4() . ':' . wp_hash( '+1234567890:22334455' ) );
+		$replacement = $issued_at . ':' . wp_generate_uuid4() . ':' . wp_hash( '+1234567890:22334455' );
+
+		// Simulate a resend writing to the same row just before the real DELETE runs.
+		$resend = static function ( string $query ) use ( $wpdb, $user, $key, $replacement ): string {
+			if ( str_starts_with( $query, "DELETE FROM $wpdb->usermeta " ) ) {
+				update_user_meta( $user->ID, $key, $replacement );
+			}
+			return $query;
+		};
+		add_filter( 'query', $resend );
+		try {
+			$this->assertFalse( $strategy->verify_code( '22334455' ) );
+		} finally {
+			remove_filter( 'query', $resend );
+		}
+
+		$this->assertSame( $replacement, get_user_meta( $user->ID, $key, true ) );
+		$this->assertTrue( $strategy->verify_code( '22334455' ) );
 	}
 
 	/**
@@ -263,7 +370,7 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 
 	public function test_validate_authentication_rejects_non_string_code(): void {
 		$user = $this->setup_user_with_phone( '+1234567890' );
-		update_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, wp_hash( '22334455' ) );
+		update_user_meta( $user->ID, Two_Factor_Twilio_SMS_API::TOKEN_META_KEY, time() . ':' . wp_generate_uuid4() . ':' . wp_hash( '+1234567890:22334455' ) );
 		$_REQUEST['two-factor-sms-code'] = [ '22334455' ];
 
 		$this->assertFalse( Two_Factor_SMS::get_instance()->validate_authentication( $user ) );

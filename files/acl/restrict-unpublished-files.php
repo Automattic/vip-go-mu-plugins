@@ -10,7 +10,11 @@ use const Automattic\VIP\Files\Acl\FILE_IS_PUBLIC;
 use const Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_DENIED;
 use const Automattic\VIP\Files\Acl\FILE_IS_PRIVATE_AND_ALLOWED;
 
-const CACHE_GROUP = 'vip-files-acl';
+const CACHE_GROUP                = 'vip-files-acl';
+const COMPANION_META_KEYS        = [ 'source_image', 'animated_video', 'animated_video_poster' ];
+const COMPANION_INDEX_KEY_PREFIX = '_vip_companion_';
+// Periodically recheck metadata written outside WordPress hooks or missed by cache invalidation.
+const COMPANION_DIRECTORY_TTL = 15 * MINUTE_IN_SECONDS;
 
 /**
  * Given a path determine whether the file is private or public
@@ -102,7 +106,12 @@ function get_attachment_id_from_file_path( $path ) {
 		)
 	);
 
-	$attachment_id = pick_attachment_id( $results, $path );
+	$attachment_id = pick_attachment_id( $results, $path, true );
+	if ( ! $attachment_id ) {
+		$attachment_id = get_attachment_id_from_companion_path( $path );
+	}
+
+	$attachment_id = $attachment_id ?: ( $results[0]->post_id ?? 0 );
 
 	wp_cache_set( $cache_key, $attachment_id, CACHE_GROUP, 5 * MINUTE_IN_SECONDS );
 
@@ -114,21 +123,17 @@ function get_attachment_id_from_file_path( $path ) {
  *
  * @param object[] $results Rows with `post_id` and `meta_value`.
  * @param string   $path    Path relative to the uploads directory.
- * @return int|string The attachment ID, or 0 if there are no rows.
+ * @param bool     $exact   Whether to require an exact path match.
+ * @return int|string The attachment ID, or 0 if no eligible row matches.
  */
-function pick_attachment_id( $results, $path ) {
-	if ( ! $results ) {
-		return 0;
-	}
-
-	// Use the first available result, but prefer a case-sensitive match, if exists.
+function pick_attachment_id( $results, $path, $exact = false ) {
 	foreach ( $results as $result ) {
 		if ( $path === $result->meta_value ) {
 			return $result->post_id;
 		}
 	}
 
-	return $results[0]->post_id;
+	return $exact ? 0 : ( $results[0]->post_id ?? 0 );
 }
 
 /**
@@ -199,7 +204,7 @@ function get_attachment_id_from_image_path( $path ) {
 		}
 	}
 
-	$attachment_id = pick_attachment_id( $main_files, $path );
+	$attachment_id = pick_attachment_id( $main_files, $path, true );
 	if ( ! $attachment_id ) {
 		update_meta_cache( 'post', $candidate_ids );
 
@@ -211,14 +216,255 @@ function get_attachment_id_from_image_path( $path ) {
 		}
 	}
 
+	if ( ! $attachment_id ) {
+		$attachment_id = get_attachment_id_from_companion_path( $path );
+	}
+
+	$attachment_id = $attachment_id ?: ( $main_files[0]->post_id ?? 0 );
+
 	wp_cache_set( $cache_key, $attachment_id, CACHE_GROUP, 5 * MINUTE_IN_SECONDS );
 
 	return $attachment_id;
 }
 
 /**
+ * Find a WordPress 7.1 media companion that doesn't share its attachment's filename stem.
+ *
+ * @param string $path Path relative to the uploads directory.
+ * @return int Attachment ID, or 0 when no companion matches.
+ */
+function get_attachment_id_from_companion_path( $path ) {
+	global $wpdb;
+
+	$filename = wp_basename( $path );
+	if ( '' === $filename ) {
+		return 0;
+	}
+
+	// Keep recognizing source image formats even on core versions without their MIME mappings.
+	$extension = strtolower( pathinfo( $filename, PATHINFO_EXTENSION ) );
+	$filetype  = wp_check_filetype( $filename, wp_get_mime_types() );
+	$mime_type = $filetype['type'] ?: '';
+	if ( ! in_array( $extension, [ 'heic', 'heif', 'jxl' ], true ) && ! str_starts_with( $mime_type, 'image/' ) && ! str_starts_with( $mime_type, 'video/' ) ) {
+		return 0;
+	}
+
+	$dir        = get_companion_directory( $path );
+	$generation = ensure_companion_directory_indexed( $dir );
+	$index_key  = get_companion_index_key( $path );
+
+	// Once the directory is complete, all claimants are available through the index.
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Callers cache the path resolution.
+	$indexed_ids          = $wpdb->get_col(
+		$wpdb->prepare( "SELECT post_id FROM $wpdb->postmeta WHERE meta_key = %s", $index_key )
+	);
+	$index_read_succeeded = ! $wpdb->last_error;
+	$indexed_id           = $index_read_succeeded ? find_attachment_with_companion( $indexed_ids, $path ) : 0;
+	if ( $index_read_succeeded && ! $wpdb->last_error && false !== $generation && wp_cache_get( get_companion_directory_cache_key( $dir ), CACHE_GROUP, true ) === $generation ) {
+		return $indexed_id;
+	}
+
+	$escaped_dir  = $wpdb->esc_like( $dir );
+	$stored_value = sprintf( 's:%d:"%s";', strlen( $filename ), $filename );
+
+	// Lowest attachment ID wins regardless of which claimants have been indexed.
+	// An indexed match bounds the search but cannot rule out older, unindexed claimants.
+	// A filename match is only a prefilter: it may occur in an unrelated metadata field.
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Both callers cache the resolved path, including misses.
+	$candidate_ids = $wpdb->get_col(
+		$wpdb->prepare(
+			"SELECT metadata.post_id FROM $wpdb->postmeta AS attached
+			STRAIGHT_JOIN $wpdb->postmeta AS metadata ON metadata.post_id = attached.post_id
+			WHERE attached.meta_key = '_wp_attached_file' AND attached.meta_value LIKE %s
+			AND attached.meta_value NOT LIKE %s AND attached.post_id < %d
+			AND metadata.meta_key = '_wp_attachment_metadata' AND LOCATE( CAST( %s AS BINARY ), metadata.meta_value ) > 0",
+			$escaped_dir . '%',
+			$escaped_dir . '%/%',
+			$indexed_id ?: PHP_INT_MAX,
+			$stored_value
+		)
+	);
+
+	$attachment_id = find_attachment_with_companion( $candidate_ids, $path );
+	if ( $attachment_id ) {
+		add_post_meta( $attachment_id, $index_key, 1, true );
+	}
+
+	return $attachment_id ?: $indexed_id;
+}
+
+/**
+ * Get the upload-relative directory, including its trailing slash when present.
+ *
+ * @param string $path Upload-relative file path.
+ * @return string
+ */
+function get_companion_directory( $path ) {
+	return substr( $path, 0, -strlen( wp_basename( $path ) ) );
+}
+
+/**
+ * Get the cache key for an upload directory's current index generation.
+ *
+ * @param string $dir Upload-relative directory.
+ * @return string
+ */
+function get_companion_directory_cache_key( $dir ) {
+	return 'companion-directory-' . md5( $dir );
+}
+
+/**
+ * Forget directory completeness when a metadata hook cannot maintain the index.
+ *
+ * @param string $path Upload-relative companion path.
+ */
+function invalidate_companion_directory_index( $path ) {
+	$dir = get_companion_directory( $path );
+	wp_cache_delete( get_companion_directory_cache_key( $dir ), CACHE_GROUP );
+}
+
+/**
+ * Index existing companion paths on the first lookup in an upload directory.
+ *
+ * @param string $dir Upload-relative directory with trailing slash, or empty for the root.
+ * @return string|false Complete generation, or false when the legacy lookup is still needed.
+ */
+function ensure_companion_directory_indexed( $dir ) {
+	global $wpdb;
+
+	$directory_key = get_companion_directory_cache_key( $dir );
+	$generation    = wp_cache_get( $directory_key, CACHE_GROUP );
+	if ( false === $generation ) {
+		// phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined -- The directory TTL is 15 minutes.
+		wp_cache_add( $directory_key, wp_generate_uuid4(), CACHE_GROUP, COMPANION_DIRECTORY_TTL );
+		$generation = wp_cache_get( $directory_key, CACHE_GROUP, true );
+		if ( false === $generation ) {
+			return false;
+		}
+	}
+
+	// A writer can retire the generation while the scan is running. A completed scan
+	// must not make that generation current again.
+	$complete_key = 'companion-directory-complete-' . $generation;
+	if ( wp_cache_get( $complete_key, CACHE_GROUP ) ) {
+		return $generation;
+	}
+
+	// Only one request scans this generation. Others retain the per-path lookup.
+	if ( ! wp_cache_add( 'companion-directory-scan-' . $generation, 1, CACHE_GROUP, MINUTE_IN_SECONDS ) ) {
+		return false;
+	}
+
+	$escaped_dir        = $wpdb->esc_like( $dir );
+	$metadata_patterns  = array_map(
+		static fn ( $key ) => '%' . $wpdb->esc_like( sprintf( 's:%d:"%s";', strlen( $key ), $key ) ) . '%',
+		COMPANION_META_KEYS
+	);
+	$metadata_predicate = implode( ' OR ', array_fill( 0, count( $metadata_patterns ), 'metadata.meta_value LIKE %s' ) );
+	$query_args         = array_merge( [ $escaped_dir . '%', $escaped_dir . '%/%' ], $metadata_patterns );
+
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Cache successful directory scans, not candidate lists.
+	$candidate_ids = $wpdb->get_col(
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders -- The predicate consists only of fixed SQL and one placeholder per metadata key.
+		$wpdb->prepare(
+			"SELECT DISTINCT attached.post_id FROM $wpdb->postmeta AS attached
+			STRAIGHT_JOIN $wpdb->postmeta AS metadata ON metadata.post_id = attached.post_id
+			WHERE attached.meta_key = '_wp_attached_file' AND attached.meta_value LIKE %s
+			AND attached.meta_value NOT LIKE %s AND metadata.meta_key = '_wp_attachment_metadata'
+			AND ( $metadata_predicate )",
+			$query_args
+		)
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders
+	);
+	if ( $wpdb->last_error ) {
+		return false;
+	}
+
+	foreach ( array_chunk( $candidate_ids, 100 ) as $batch ) {
+		update_meta_cache( 'post', $batch );
+		if ( $wpdb->last_error ) {
+			return false;
+		}
+
+		foreach ( $batch as $attachment_id ) {
+			foreach ( get_attachment_companion_paths( $attachment_id ) as $path ) {
+				if ( get_companion_directory( $path ) === $dir && ! ensure_companion_path_indexed( $attachment_id, $path ) ) {
+					return false;
+				}
+			}
+		}
+	}
+
+	if ( wp_cache_get( $directory_key, CACHE_GROUP, true ) !== $generation ) {
+		return false;
+	}
+
+	// phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined -- The directory TTL is 15 minutes.
+	wp_cache_set( $complete_key, 1, CACHE_GROUP, COMPANION_DIRECTORY_TTL );
+	return $generation;
+}
+
+/**
+ * Ensure one attachment has an index entry for its companion path.
+ *
+ * @param int    $attachment_id Attachment ID.
+ * @param string $path          Upload-relative companion path.
+ * @return bool Whether the entry exists.
+ */
+function ensure_companion_path_indexed( $attachment_id, $path ) {
+	$key = get_companion_index_key( $path );
+	return metadata_exists( 'post', $attachment_id, $key )
+		|| (bool) add_post_meta( $attachment_id, $key, 1, true )
+		|| metadata_exists( 'post', $attachment_id, $key );
+}
+
+/**
+ * Find the lowest-ID candidate that still lists the exact companion path.
+ *
+ * @param int[]  $candidate_ids Attachment IDs to check.
+ * @param string $path          Path relative to the uploads directory.
+ * @return int Attachment ID, or 0 when no candidate matches.
+ */
+function find_attachment_with_companion( $candidate_ids, $path ) {
+	sort( $candidate_ids, SORT_NUMERIC );
+	update_meta_cache( 'post', $candidate_ids );
+	foreach ( $candidate_ids as $candidate_id ) {
+		if ( in_array( $path, get_attachment_companion_paths( $candidate_id ), true ) ) {
+			return (int) $candidate_id;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * Return exact upload-relative paths for the attachment's media companions.
+ *
+ * @param int $attachment_id Attachment ID.
+ * @return string[]
+ */
+function get_attachment_companion_paths( $attachment_id ) {
+	$file     = get_post_meta( $attachment_id, '_wp_attached_file', true );
+	$metadata = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
+	if ( ! is_string( $file ) || '' === $file || ! is_array( $metadata ) ) {
+		return [];
+	}
+
+	$dir   = get_companion_directory( $file );
+	$paths = [];
+	foreach ( COMPANION_META_KEYS as $key ) {
+		$name = $metadata[ $key ] ?? null;
+		if ( is_string( $name ) && '' !== $name && wp_basename( $name ) === $name && ! str_contains( $name, '?' ) ) {
+			$paths[] = $dir . $name;
+		}
+	}
+
+	return array_unique( $paths );
+}
+
+/**
  * Paths of an attachment's files, relative to the uploads directory: its main file first, then its
- * original, copies replaced in the image editor and generated sizes.
+ * original, copies replaced in the image editor, generated sizes and media companions.
  *
  * @param int $attachment_id Attachment ID.
  * @return string[]
@@ -240,7 +486,11 @@ function get_attachment_file_paths( $attachment_id ) {
 		is_array( $backup_sizes ) ? array_column( $backup_sizes, 'file' ) : []
 	);
 
-	$dir   = substr( $file, 0, -strlen( wp_basename( $file ) ) );
+	foreach ( COMPANION_META_KEYS as $key ) {
+		$names[] = $metadata[ $key ] ?? '';
+	}
+
+	$dir   = get_companion_directory( $file );
 	$paths = [];
 	foreach ( $names as $name ) {
 		// Skip VIP's dynamic sizes (photo.jpg?resize=...), which aren't files but can end up in the metadata.
@@ -253,6 +503,17 @@ function get_attachment_file_paths( $attachment_id ) {
 }
 
 /**
+ * Persistent post meta key for an exact companion path. Keep the key short enough
+ * to fit entirely within the postmeta meta_key index prefix.
+ *
+ * @param string $path Path relative to the uploads directory.
+ * @return string
+ */
+function get_companion_index_key( $path ) {
+	return COMPANION_INDEX_KEY_PREFIX . md5( $path );
+}
+
+/**
  * Cache key for an attachment lookup by path.
  *
  * @param string $path Path relative to the uploads directory.
@@ -260,7 +521,7 @@ function get_attachment_file_paths( $attachment_id ) {
  * @return string
  */
 function get_path_cache_key( $path, $type = 'path' ) {
-	return $type . '_' . md5( $path );
+	return $type . '_' . md5( $path ) . '_' . wp_cache_get_last_changed( CACHE_GROUP );
 }
 
 /**
@@ -358,7 +619,7 @@ function send_derived_file_purges() {
 
 /**
  * URLs of an attachment's files: its main file first, then its original, copies replaced in the image
- * editor and generated sizes.
+ * editor, generated sizes and media companions.
  *
  * @param int $attachment_id Attachment ID.
  * @return string[]
