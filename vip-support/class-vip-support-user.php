@@ -669,11 +669,12 @@ class User {
 			return;
 		}
 
+		// phpcs:disable Squiz.Classes.SelfMemberReference.NotUsed -- Keep the revocation predicates bound to User without late static dispatch.
 		// Retry network revocation for inactive Support users even if lockout masks their privileges.
-		if ( self::user_has_vip_support_role( $user->ID, false ) ) {
+		if ( User::user_has_vip_support_role( $user->ID, false ) ) {
 			$revoked = self::revoke_support_super_admin_and_log_failure( $user );
 			if ( ! is_wp_error( $revoked )
-				&& self::is_a8c_email( $user->user_email )
+				&& User::is_a8c_email( $user->user_email )
 				&& $this->is_allowed_email( $user->user_email )
 				&& ! $this->user_has_verified_email( $user->ID )
 				&& ! get_user_meta( $user->ID, self::META_VERIFICATION_DATA, true )
@@ -686,11 +687,12 @@ class User {
 			// This site limits which support users it allows, and this one is not listed. Roles are
 			// per site, so look for support users across the network: they may log in through a
 			// subsite where they do not have the role.
-			if ( self::has_vip_support_meta( $user->ID ) || self::has_vip_support_role_on_any_site( $user->ID ) ) {
+			if ( User::has_vip_support_meta( $user->ID ) || User::has_vip_support_role_on_any_site( $user->ID ) ) {
 				self::revoke_support_super_admin_and_log_failure( $user );
 			}
 			return;
 		}
+		// phpcs:enable Squiz.Classes.SelfMemberReference.NotUsed
 		if ( self::user_has_vip_support_role( $user->ID ) && $this->user_has_verified_email( $user->ID ) && ! is_super_admin( $user->ID ) ) {
 			// This user is VIP Support, verified, let's give them
 			// great power and responsibility
@@ -1045,66 +1047,71 @@ class User {
 			return true;
 		}
 
-		global $wpdb, $super_admins;
+		global $super_admins;
 
-		$error = new WP_Error( 'support-super-admin-revoke-failed', 'Could not confirm VIP Support super-admin revocation.' );
-		if ( ! $user->exists() || ( isset( $super_admins ) && in_array( $user->user_login, (array) $super_admins, true ) ) ) {
-			return $error;
+		if ( ! $user->exists()
+			|| ( isset( $super_admins ) && in_array( $user->user_login, (array) $super_admins, true ) )
+			|| ! self::revoke_stored_super_admin( $user, get_current_network_id() )
+		) {
+			return new WP_Error( 'support-super-admin-revoke-failed', 'Could not confirm VIP Support super-admin revocation.' );
 		}
 
-		$network_id = get_current_network_id();
+		return true;
+	}
+
+	/**
+	 * Read the authoritative list and apply the revocation to that snapshot.
+	 *
+	 * @param WP_User $user VIP Support user.
+	 * @param int     $network_id Current network ID.
+	 * @return bool Whether revocation was confirmed.
+	 */
+	private static function revoke_stored_super_admin( WP_User $user, int $network_id ): bool {
+		global $wpdb;
+
 		if ( method_exists( $wpdb, 'send_reads_to_masters' ) ) {
 			$wpdb->send_reads_to_masters();
 		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery -- Filtered and cached reads cannot verify the stored privilege list during lockout.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Filtered and cached reads cannot verify the stored privilege list during lockout.
 		$rows = $wpdb->get_results( $wpdb->prepare(
 			"SELECT meta_id, meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = 'site_admins' LIMIT 2",
 			$network_id
 		) );
 
 		if ( $wpdb->last_error || count( $rows ) > 1 ) {
-			return $error;
+			return false;
 		}
 
 		$row = $rows[0] ?? null;
 		// WordPress defaults to the login 'admin' if the option does not exist.
 		$admins = $row ? maybe_unserialize( $row->meta_value ) : [ 'admin' ];
-		if ( ! is_array( $admins ) ) {
-			return $error;
-		}
 
+		return is_array( $admins ) && self::apply_super_admin_revocation( $user, $network_id, $row, $admins );
+	}
+
+	/**
+	 * Remove the target login and confirm it is not cached.
+	 *
+	 * @param WP_User      $user VIP Support user.
+	 * @param int          $network_id Current network ID.
+	 * @param object|null  $row Stored option row, if present.
+	 * @param array        $admins Super-admin logins from the snapshot.
+	 * @return bool Whether revocation was confirmed.
+	 */
+	private static function apply_super_admin_revocation( WP_User $user, int $network_id, ?object $row, array $admins ): bool {
 		$remaining = array_filter( $admins, static function ( $login ) use ( $user ) {
 			return $login !== $user->user_login;
 		} );
 		$changed   = $remaining !== $admins;
-		if ( $changed ) {
-			if ( ! $row || get_site_option( 'admin_email' ) === $user->user_email ) {
-				return $error;
-			}
 
-			do_action( 'revoke_super_admin', $user->ID );
-			$updated = $wpdb->query( $wpdb->prepare(
-				"UPDATE $wpdb->sitemeta SET meta_value = %s WHERE meta_id = %d AND BINARY meta_value = %s",
-				maybe_serialize( $remaining ),
-				$row->meta_id,
-				$row->meta_value
-			) );
-			if ( 1 !== $updated ) {
-				return $error;
-			}
+		if ( $changed && ! self::write_super_admin_revocation( $user, $row, $remaining ) ) {
+			return false;
 		}
-		// phpcs:enable WordPress.DB.DirectDatabaseQuery
 
 		// An earlier attempt may have updated storage but failed to invalidate the cached list.
-		$cache_key = "$network_id:site_admins";
-		if ( ! wp_cache_delete( $cache_key, 'site-options' ) ) {
-			$found         = null;
-			$cached_admins = wp_cache_get( $cache_key, 'site-options', true, $found );
-			// A failed cache read can return false without reporting a cache miss.
-			if ( false !== $found && ( ! is_array( $cached_admins ) || in_array( $user->user_login, $cached_admins, true ) ) ) {
-				return $error;
-			}
+		if ( ! self::clear_revoked_super_admin_cache( $network_id, $user->user_login ) ) {
+			return false;
 		}
 
 		if ( $changed ) {
@@ -1112,6 +1119,56 @@ class User {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Persist the revocation only if the stored admin list has not changed.
+	 *
+	 * @param WP_User     $user VIP Support user.
+	 * @param object|null $row Stored option row, if present.
+	 * @param array       $remaining Logins to keep.
+	 * @return bool Whether the update affected the expected row.
+	 */
+	private static function write_super_admin_revocation( WP_User $user, ?object $row, array $remaining ): bool {
+		if ( ! $row || get_site_option( 'admin_email' ) === $user->user_email ) {
+			return false;
+		}
+
+		global $wpdb;
+
+		do_action( 'revoke_super_admin', $user->ID );
+
+		// update_network_option() is blocked by lockout and cannot condition writes on the stored value.
+		// Compare the original serialized bytes atomically so we don't overwrite concurrent admin changes.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- A conditional write is required to preserve concurrent changes.
+		$updated = $wpdb->query( $wpdb->prepare(
+			"UPDATE $wpdb->sitemeta SET meta_value = %s WHERE meta_id = %d AND BINARY meta_value = %s",
+			maybe_serialize( $remaining ),
+			$row->meta_id,
+			$row->meta_value
+		) );
+
+		return 1 === $updated;
+	}
+
+	/**
+	 * Invalidate the cache or confirm it already excludes the target login.
+	 *
+	 * @param int    $network_id Current network ID.
+	 * @param string $login Revoked super-admin login.
+	 * @return bool Whether the cached list is absent or excludes the login.
+	 */
+	private static function clear_revoked_super_admin_cache( int $network_id, string $login ): bool {
+		$cache_key = "$network_id:site_admins";
+		if ( wp_cache_delete( $cache_key, 'site-options' ) ) {
+			return true;
+		}
+
+		$found         = null;
+		$cached_admins = wp_cache_get( $cache_key, 'site-options', true, $found );
+
+		// A failed cache read can return false without reporting a cache miss.
+		return false === $found || ( is_array( $cached_admins ) && ! in_array( $login, $cached_admins, true ) );
 	}
 
 	/**
