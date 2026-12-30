@@ -339,6 +339,36 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 		}
 	}
 
+	public function test__set_user_role__sends_one_verification_email_to_existing_account_without_site_role(): void {
+		Role::init()->maybe_upgrade_version();
+		$email = 'existing-no-role@automattic.com';
+
+		$recipients   = [];
+		$capture_mail = static function ( $result, $mail ) use ( &$recipients ) {
+			$recipients[] = $mail['to'];
+			return true;
+		};
+		add_filter( 'pre_wp_mail', $capture_mail, 10, 2 );
+		Constant_Mocker::define( 'VIP_SUPPORT_USER_ALLOWED_EMAILS', [ $email ] );
+
+		try {
+			$user = $this->factory()->user->create_and_get( [
+				'user_email' => $email,
+				'role'       => '',
+			] );
+			$this->assertSame( [], $recipients, 'Creating an account without the Support role sends nothing.' );
+
+			$user->set_role( Role::VIP_SUPPORT_ROLE );
+
+			$user = get_userdata( $user->ID );
+			$this->assertSame( [], $user->roles, 'The rejected assignment keeps the account without a site role.' );
+			$this->assertSame( [ $email ], $recipients, 'Existing accounts receive exactly one verification email.' );
+		} finally {
+			Constant_Mocker::undefine( 'VIP_SUPPORT_USER_ALLOWED_EMAILS' );
+			remove_filter( 'pre_wp_mail', $capture_mail, 10 );
+		}
+	}
+
 	public function test__login__retries_failed_verification_mail(): void {
 		if ( ! is_multisite() ) {
 			$this->markTestSkipped( 'Only valid for multisite' );

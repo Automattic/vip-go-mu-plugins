@@ -412,9 +412,9 @@ class User {
 			}
 			if ( self::is_a8c_email( $user->user_email ) && ! $this->user_has_verified_email( $user_id ) ) {
 				$this->message_replace = self::MSG_BLOCK_UPGRADE_VERIFY_EMAIL;
-				if ( '' !== $revert_role_to ) {
-					$this->send_verification_email( $user_id );
-				}
+				// The role hook cannot tell whether user_register will follow for a new account,
+				// so send here and let action_user_register() skip the second copy for those.
+				$this->send_verification_email( $user_id );
 			} else {
 				$this->message_replace = self::MSG_BLOCK_UPGRADE_NON_A11N;
 			}
@@ -552,7 +552,10 @@ class User {
 				return;
 			}
 			$this->registering_a11n = true;
-			$this->send_verification_email( $user_id );
+			if ( ! $pending_registration ) {
+				// Rejected assignments already sent their verification email from action_set_user_role().
+				$this->send_verification_email( $user_id );
+			}
 		} elseif ( self::MSG_BLOCK_UPGRADE_NON_A11N == $this->message_replace ) {
 				$this->message_replace = self::MSG_BLOCK_NEW_NON_VIP_USER;
 		}
