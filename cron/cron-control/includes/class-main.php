@@ -30,11 +30,6 @@ class Main extends Singleton {
 
 		$missing_reqs = [];
 
-		if ( ! defined( '\WP_CRON_CONTROL_SECRET' ) ) {
-			/* translators: 1: Constant name */
-			$missing_reqs[] = sprintf( __( 'Must define the constant %1$s.', 'automattic-cron-control' ), '<code>WP_CRON_CONTROL_SECRET</code>' );
-		}
-
 		$required_php_version = '7.4';
 		if ( version_compare( phpversion(), $required_php_version, '<' ) ) {
 			/* translators: 1: PHP version */
@@ -86,7 +81,10 @@ class Main extends Singleton {
 		Events_Store::instance();
 		Events::instance();
 		Internal_Events::instance();
-		REST_API::instance();
+
+		if ( REST_API::is_enabled() ) {
+			REST_API::instance();
+		}
 
 		if ( Events_Store::is_installed() ) {
 			// Once we've confirmed that the table is installed, start taking over the core cron APIs.

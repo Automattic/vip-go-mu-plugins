@@ -23,6 +23,10 @@ function is_internal_event( $action ) {
  * @return string|bool
  */
 function get_endpoint_type() {
+	if ( ! REST_API::is_enabled() ) {
+		return false;
+	}
+
 	// Request won't change, so hold for the duration.
 	static $endpoint_slug = null;
 	if ( ! is_null( $endpoint_slug ) ) {
