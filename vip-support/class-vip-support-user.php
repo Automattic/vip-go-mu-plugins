@@ -396,7 +396,15 @@ class User {
 			} else {
 				$revert_role_to = $old_roles[0];
 			}
-			$this->demote_user_from_vip_support_to( $user->ID, $revert_role_to );
+			if ( in_array( Role::VIP_SUPPORT_ROLE, (array) $old_roles, true ) || in_array( Role::VIP_SUPPORT_INACTIVE_ROLE, (array) $old_roles, true ) ) {
+				$revoked = $this->demote_user_from_vip_support_to( $user->ID, $revert_role_to );
+				if ( is_wp_error( $revoked ) ) {
+					$this->reverting_role = false;
+					return;
+				}
+			} else {
+				$user->set_role( $revert_role_to );
+			}
 			if ( self::is_a8c_email( $user->user_email ) && ! $this->user_has_verified_email( $user_id ) ) {
 				$this->message_replace = self::MSG_BLOCK_UPGRADE_VERIFY_EMAIL;
 				$this->send_verification_email( $user_id );
@@ -526,10 +534,13 @@ class User {
 	public function action_user_register( $user_id ) {
 		$user = new WP_User( $user_id );
 		if ( self::is_a8c_email( $user->user_email ) && self::user_has_vip_support_role( $user->ID ) ) {
-			$this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
-			$this->registering_a11n = true;
+			$revoked = $this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
 			// @TODO Abstract this into an UNVERIFY method
 			$this->mark_user_email_unverified( $user_id );
+			if ( is_wp_error( $revoked ) ) {
+				return;
+			}
+			$this->registering_a11n = true;
 			$this->send_verification_email( $user_id );
 		} elseif ( self::MSG_BLOCK_UPGRADE_NON_A11N == $this->message_replace ) {
 				$this->message_replace = self::MSG_BLOCK_NEW_NON_VIP_USER;
@@ -546,10 +557,13 @@ class User {
 		$user           = new WP_User( $user_id );
 		$verified_email = get_user_meta( $user_id, self::META_EMAIL_VERIFIED, true );
 		if ( $user->user_email !== $verified_email && self::user_has_vip_support_role( $user_id ) ) {
-			$this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
-			$this->message_replace = self::MSG_DOWNGRADE_VIP_USER;
+			$revoked = $this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
 			delete_user_meta( $user_id, self::META_EMAIL_VERIFIED );
 			delete_user_meta( $user_id, self::META_VERIFICATION_DATA );
+			if ( is_wp_error( $revoked ) ) {
+				return;
+			}
+			$this->message_replace = self::MSG_DOWNGRADE_VIP_USER;
 			if ( self::user_has_vip_support_role( $user_id ) || self::user_has_vip_support_role( $user_id, false ) ) {
 				$this->send_verification_email( $user_id );
 			}
@@ -654,20 +668,26 @@ class User {
 		if ( ! is_multisite() ) {
 			return;
 		}
-		// If the user:
-		// * Is an inactive support user
-		// * Is a super admin
-		// …revoke their powers
-		if ( self::user_has_vip_support_role( $user->ID, false ) && is_super_admin( $user->ID ) ) {
-			revoke_super_admin( $user->ID );
+
+		// Retry network revocation for inactive Support users even if lockout masks their privileges.
+		if ( self::user_has_vip_support_role( $user->ID, false ) ) {
+			$revoked = self::revoke_support_super_admin_and_log_failure( $user );
+			if ( ! is_wp_error( $revoked )
+				&& self::is_a8c_email( $user->user_email )
+				&& $this->is_allowed_email( $user->user_email )
+				&& ! $this->user_has_verified_email( $user->ID )
+				&& ! get_user_meta( $user->ID, self::META_VERIFICATION_DATA, true )
+			) {
+				$this->send_verification_email( $user->ID );
+			}
 			return;
 		}
 		if ( ! $this->is_allowed_email( $user->user_email ) ) {
 			// This site limits which support users it allows, and this one is not listed. Roles are
 			// per site, so look for support users across the network: they may log in through a
 			// subsite where they do not have the role.
-			if ( is_super_admin( $user->ID ) && ( self::has_vip_support_meta( $user->ID ) || self::has_vip_support_role_on_any_site( $user->ID ) ) ) {
-				revoke_super_admin( $user->ID );
+			if ( self::has_vip_support_meta( $user->ID ) || self::has_vip_support_role_on_any_site( $user->ID ) ) {
+				self::revoke_support_super_admin_and_log_failure( $user );
 			}
 			return;
 		}
@@ -979,18 +999,119 @@ class User {
 	}
 
 	/**
-	 * Demote a user to a
+	 * Demote a VIP Support user, including their network privileges.
 	 *
-	 * @param $user_id
-	 * @param $revert_role_to
+	 * @param int    $user_id        User ID.
+	 * @param string $revert_role_to Site role to restore.
+	 * @return true|WP_Error Whether network revocation was confirmed.
 	 */
 	protected function demote_user_from_vip_support_to( $user_id, $revert_role_to ) {
-		$user = new WP_User( $user_id );
+		$user    = new WP_User( $user_id );
+		$revoked = self::revoke_support_super_admin_and_log_failure( $user );
+
+		// Deactivate the site role even if network revocation needs another attempt.
 		$user->set_role( $revert_role_to );
-		if ( is_multisite() ) {
-			require_once ABSPATH . '/wp-admin/includes/ms.php';
-			revoke_super_admin( $user_id );
+
+		return $revoked;
+	}
+
+	/**
+	 * Surface revocation failures from WordPress callbacks that cannot return an error.
+	 *
+	 * @param WP_User $user VIP Support user.
+	 * @return true|WP_Error Whether network revocation was confirmed.
+	 */
+	private static function revoke_support_super_admin_and_log_failure( WP_User $user ) {
+		$revoked = self::revoke_support_super_admin( $user );
+		if ( is_wp_error( $revoked ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Surface failed network revocation from WordPress action callbacks.
+			error_log( sprintf( 'VIP Support user %d: %s', $user->ID, $revoked->get_error_message() ) );
 		}
+
+		return $revoked;
+	}
+
+	/**
+	 * Remove only this user's login from the stored network super-admin list.
+	 *
+	 * Lockout masks reads and rejects ordinary whole-list writes. Keep those
+	 * protections in place and condition the removal on the exact stored value.
+	 *
+	 * @param WP_User $user VIP Support user or target of a rejected Support role change.
+	 * @return true|WP_Error Whether network revocation was confirmed.
+	 */
+	private static function revoke_support_super_admin( WP_User $user ) {
+		if ( ! is_multisite() ) {
+			return true;
+		}
+
+		global $wpdb, $super_admins;
+
+		$error = new WP_Error( 'support-super-admin-revoke-failed', 'Could not confirm VIP Support super-admin revocation.' );
+		if ( ! $user->exists() || ( isset( $super_admins ) && in_array( $user->user_login, (array) $super_admins, true ) ) ) {
+			return $error;
+		}
+
+		$network_id = get_current_network_id();
+		if ( method_exists( $wpdb, 'send_reads_to_masters' ) ) {
+			$wpdb->send_reads_to_masters();
+		}
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery -- Filtered and cached reads cannot verify the stored privilege list during lockout.
+		$rows = $wpdb->get_results( $wpdb->prepare(
+			"SELECT meta_id, meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = 'site_admins' LIMIT 2",
+			$network_id
+		) );
+
+		if ( $wpdb->last_error || count( $rows ) > 1 ) {
+			return $error;
+		}
+
+		$row = $rows[0] ?? null;
+		// WordPress defaults to the login 'admin' if the option does not exist.
+		$admins = $row ? maybe_unserialize( $row->meta_value ) : [ 'admin' ];
+		if ( ! is_array( $admins ) ) {
+			return $error;
+		}
+
+		$remaining = array_filter( $admins, static function ( $login ) use ( $user ) {
+			return $login !== $user->user_login;
+		} );
+		$changed   = $remaining !== $admins;
+		if ( $changed ) {
+			if ( ! $row || get_site_option( 'admin_email' ) === $user->user_email ) {
+				return $error;
+			}
+
+			do_action( 'revoke_super_admin', $user->ID );
+			$updated = $wpdb->query( $wpdb->prepare(
+				"UPDATE $wpdb->sitemeta SET meta_value = %s WHERE meta_id = %d AND BINARY meta_value = %s",
+				maybe_serialize( $remaining ),
+				$row->meta_id,
+				$row->meta_value
+			) );
+			if ( 1 !== $updated ) {
+				return $error;
+			}
+		}
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery
+
+		// An earlier attempt may have updated storage but failed to invalidate the cached list.
+		$cache_key = "$network_id:site_admins";
+		if ( ! wp_cache_delete( $cache_key, 'site-options' ) ) {
+			$found         = null;
+			$cached_admins = wp_cache_get( $cache_key, 'site-options', true, $found );
+			// A failed cache read can return false without reporting a cache miss.
+			if ( false !== $found && ( ! is_array( $cached_admins ) || in_array( $user->user_login, $cached_admins, true ) ) ) {
+				return $error;
+			}
+		}
+
+		if ( $changed ) {
+			do_action( 'revoked_super_admin', $user->ID );
+		}
+
+		return true;
 	}
 
 	/**
@@ -1088,8 +1209,11 @@ class User {
 			return new WP_Error( 'not-support-user', 'Specified user is not a support user' );
 		}
 
-		// Revoke access before deleting, so the user loses it even if deletion fails part way.
-		revoke_super_admin( $user->ID );
+		// Do not release the login for reuse until network revocation is confirmed.
+		$revoked = self::revoke_support_super_admin( $user );
+		if ( is_wp_error( $revoked ) ) {
+			return $revoked;
+		}
 
 		foreach ( array_keys( get_blogs_of_user( $user->ID, true ) ) as $site_id ) {
 			// Empty the capabilities instead of deleting them: they are the site membership

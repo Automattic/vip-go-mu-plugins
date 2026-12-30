@@ -259,4 +259,92 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 
 		$this->assertFalse( $removed_user_obj, 'User was not deleted' );
 	}
+
+	public function test__login__sends_email_verification_after_revocation_retry_succeeds(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		Role::init()->maybe_upgrade_version();
+		$instance  = User::init();
+		$new_email = 'replacement-support@automattic.com';
+		$user_id   = User::add( [
+			'user_email' => 'original-support@automattic.com',
+			'user_login' => 'vip_email_retry',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $user_id );
+		$this->assertTrue( is_super_admin( $user_id ) );
+
+		$recipients      = [];
+		$capture_mail    = static function ( $result, $mail ) use ( &$recipients ) {
+			$recipients[] = $mail['to'];
+			return true;
+		};
+		$protected_email = static function () use ( $new_email ) {
+			return $new_email;
+		};
+		add_filter( 'pre_wp_mail', $capture_mail, 10, 2 );
+		$email_change_disabled = static function () {
+			return false;
+		};
+		add_filter( 'send_email_change_email', $email_change_disabled );
+		add_filter( 'pre_site_option_admin_email', $protected_email );
+
+		try {
+			$this->assertSame( $user_id, wp_update_user( [
+				'ID'         => $user_id,
+				'user_email' => $new_email,
+			] ) );
+			$user = get_userdata( $user_id );
+			$this->assertTrue( User::user_has_vip_support_role( $user_id, false ) );
+			$this->assertTrue( is_super_admin( $user_id ) );
+			$instance->action_wp_login( $user->user_login, $user );
+			$this->assertSame( [], $recipients, 'Do not send verification while revocation is blocked.' );
+
+			remove_filter( 'pre_site_option_admin_email', $protected_email );
+			$instance->action_wp_login( $user->user_login, $user );
+			$this->assertFalse( is_super_admin( $user_id ) );
+			$instance->action_wp_login( $user->user_login, $user );
+			$this->assertSame( [ $new_email ], $recipients, 'Send verification once after revocation succeeds.' );
+		} finally {
+			remove_filter( 'pre_site_option_admin_email', $protected_email );
+			remove_filter( 'pre_wp_mail', $capture_mail );
+			remove_filter( 'send_email_change_email', $email_change_disabled );
+		}
+	}
+
+	public function test__remove__preserves_user_when_super_admin_revocation_fails(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$user_id = User::add( [
+			'user_email' => 'protected-support@automattic.com',
+			'user_login' => 'vip_protected_support',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $user_id );
+		$user                  = get_userdata( $user_id );
+		$original_capabilities = $user->caps;
+		$original_super_admins = $GLOBALS['super_admins'] ?? null;
+		// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate a configured super-admin override for this test only.
+		$GLOBALS['super_admins'] = array_merge( get_super_admins(), [ $user->user_login ] );
+
+		try {
+			$result = User::remove( $user_id, 'id' );
+			$this->assertWPError( $result );
+			$this->assertSame( 'support-super-admin-revoke-failed', $result->get_error_code() );
+			$remaining_user = get_userdata( $user_id );
+			$this->assertInstanceOf( \WP_User::class, $remaining_user );
+			$this->assertSame( $original_capabilities, $remaining_user->caps );
+		} finally {
+			if ( null === $original_super_admins ) {
+				unset( $GLOBALS['super_admins'] );
+			} else {
+				// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the override after the test.
+				$GLOBALS['super_admins'] = $original_super_admins;
+			}
+		}
+	}
 }

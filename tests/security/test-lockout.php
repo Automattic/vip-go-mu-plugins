@@ -200,4 +200,53 @@ class Lockout_Test extends WP_UnitTestCase {
 		$expected_site_admins = $expect_blocked ? $original_site_admins : array_merge( $original_site_admins, [ $user2->user_login ] );
 		$this->assertEquals( $expected_site_admins, $actual_site_admins );
 	}
+
+	public function get_test_data__active_lockout_states(): array {
+		return [
+			'locked'   => [ Lockout::ACCOUNT_STATUS_LOCK ],
+			'shutdown' => [ Lockout::ACCOUNT_STATUS_SHUTDOWN ],
+		];
+	}
+
+	/**
+	 * @dataProvider get_test_data__active_lockout_states
+	 */
+	public function test__remove_support_user_revokes_stored_super_admin_during_lockout( $state ): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+
+		$support_id = \Automattic\VIP\Support_User\User::add( [
+			'user_email' => 'lockout-removal@automattic.com',
+			'user_login' => 'vip_lockout_removal',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+		$other_admin = $this->factory()->user->create_and_get();
+		$this->assertTrue( grant_super_admin( $other_admin->ID ) );
+		// User::add() grants network privileges to allowed Support accounts.
+		$this->assertTrue( is_super_admin( $support_id ) );
+		$expected_admins = array_diff( get_super_admins(), [ 'vip_lockout_removal' ] );
+
+		wp_set_current_user( 0 );
+		Constant_Mocker::define( 'VIP_LOCKOUT_STATE', $state );
+		try {
+			$this->lockout = new Lockout();
+			$this->assertNotContains( 'vip_lockout_removal', get_super_admins() );
+
+			$this->assertTrue( \Automattic\VIP\Support_User\User::remove( $support_id, 'id' ) );
+			$this->assertFalse( get_userdata( $support_id ) );
+
+			$stored_admins = $wpdb->get_var( $wpdb->prepare(
+				"SELECT meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = 'site_admins'",
+				get_current_network_id()
+			) );
+			$this->assertSame( $expected_admins, maybe_unserialize( $stored_admins ) );
+		} finally {
+			Constant_Mocker::undefine( 'VIP_LOCKOUT_STATE' );
+		}
+		$this->assertSame( $expected_admins, get_super_admins(), 'Unlocking must not restore revoked privileges from cache.' );
+	}
 }
