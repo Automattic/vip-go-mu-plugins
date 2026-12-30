@@ -314,6 +314,86 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 		}
 	}
 
+	public function test__login__preserves_network_admin_after_rejected_support_assignment(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		Role::init()->maybe_upgrade_version();
+		$instance = User::init();
+		$user     = $this->factory()->user->create_and_get( [
+			'user_email' => 'network-admin@automattic.com',
+			'role'       => '',
+		] );
+		$this->assertTrue( grant_super_admin( $user->ID ) );
+		Constant_Mocker::define( 'VIP_SUPPORT_USER_ALLOWED_EMAILS', [ 'allowed@automattic.com' ] );
+
+		try {
+			$user->set_role( Role::VIP_SUPPORT_ROLE );
+			$user = get_userdata( $user->ID );
+			$this->assertSame( [], $user->roles );
+			$instance->action_wp_login( $user->user_login, $user );
+			$this->assertTrue( is_super_admin( $user->ID ) );
+		} finally {
+			Constant_Mocker::undefine( 'VIP_SUPPORT_USER_ALLOWED_EMAILS' );
+		}
+	}
+
+	public function test__login__retries_failed_verification_mail(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		Role::init()->maybe_upgrade_version();
+		$instance   = User::init();
+		$email      = 'mail-retry@automattic.com';
+		$recipients = [];
+		$send_mail  = static function ( $result, $mail ) use ( &$recipients ) {
+			$recipients[] = $mail['to'];
+			return count( $recipients ) > 1;
+		};
+		add_filter( 'pre_wp_mail', $send_mail, 10, 2 );
+
+		try {
+			$user = $this->factory()->user->create_and_get( [
+				'user_email' => $email,
+				'role'       => Role::VIP_SUPPORT_ROLE,
+			] );
+			$this->assertTrue( User::user_has_vip_support_role( $user->ID, false ) );
+			$this->assertSame( [ $email ], $recipients, 'Registration attempts verification even if mail fails.' );
+			$instance->action_wp_login( $user->user_login, $user );
+			$this->assertSame( [ $email, $email ], $recipients, 'Login retries the failed send.' );
+			$instance->action_wp_login( $user->user_login, $user );
+			$this->assertSame( [ $email, $email ], $recipients, 'Login does not resend a delivered verification.' );
+		} finally {
+			remove_filter( 'pre_wp_mail', $send_mail, 10 );
+		}
+	}
+
+	public function test__login__skips_membership_enumeration_for_ordinary_users(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$instance = User::init();
+		$user     = $this->factory()->user->create_and_get( [ 'role' => 'subscriber' ] );
+		$lookups  = [];
+		$observe  = static function ( $sites, $user_id ) use ( &$lookups ) {
+			$lookups[] = $user_id;
+			return $sites;
+		};
+		Constant_Mocker::define( 'VIP_SUPPORT_USER_ALLOWED_EMAILS', [ 'allowed@automattic.com' ] );
+		add_filter( 'pre_get_blogs_of_user', $observe, 10, 2 );
+
+		try {
+			$instance->action_wp_login( $user->user_login, $user );
+			$this->assertNotContains( $user->ID, $lookups );
+		} finally {
+			remove_filter( 'pre_get_blogs_of_user', $observe, 10 );
+			Constant_Mocker::undefine( 'VIP_SUPPORT_USER_ALLOWED_EMAILS' );
+		}
+	}
+
 	public function test__remove__preserves_user_when_super_admin_revocation_fails(): void {
 		if ( ! is_multisite() ) {
 			$this->markTestSkipped( 'Only valid for multisite' );

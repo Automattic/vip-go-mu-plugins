@@ -130,6 +130,9 @@ class User {
 	 */
 	protected $registering_a11n;
 
+	/** @var array<int, true> Rejected role assignments awaiting a possible user_register action. */
+	private array $pending_support_registrations = [];
+
 	/**
 	 * Initiate an instance of this class if one doesn't
 	 * exist already. Return the User instance.
@@ -389,7 +392,9 @@ class User {
 			// @FIXME This could be expressed more simply, probably :|
 			if ( ! is_array( $old_roles ) || ! isset( $old_roles[0] ) ) {
 				if ( self::is_a8c_email( $user->user_email ) ) {
-					$revert_role_to = Role::VIP_SUPPORT_INACTIVE_ROLE;
+					// Core sets the role before user_register. Only that hook can confirm this is a new account.
+					$this->pending_support_registrations[ $user_id ] = true;
+					$revert_role_to                                  = '';
 				} else {
 					$revert_role_to = 'subscriber';
 				}
@@ -407,7 +412,9 @@ class User {
 			}
 			if ( self::is_a8c_email( $user->user_email ) && ! $this->user_has_verified_email( $user_id ) ) {
 				$this->message_replace = self::MSG_BLOCK_UPGRADE_VERIFY_EMAIL;
-				$this->send_verification_email( $user_id );
+				if ( '' !== $revert_role_to ) {
+					$this->send_verification_email( $user_id );
+				}
 			} else {
 				$this->message_replace = self::MSG_BLOCK_UPGRADE_NON_A11N;
 			}
@@ -532,8 +539,11 @@ class User {
 	 * @param int $user_id The ID of the user which has been registered.
 	 */
 	public function action_user_register( $user_id ) {
-		$user = new WP_User( $user_id );
-		if ( self::is_a8c_email( $user->user_email ) && self::user_has_vip_support_role( $user->ID ) ) {
+		$user                 = new WP_User( $user_id );
+		$pending_registration = isset( $this->pending_support_registrations[ $user_id ] );
+		unset( $this->pending_support_registrations[ $user_id ] );
+
+		if ( self::is_a8c_email( $user->user_email ) && ( $pending_registration || self::user_has_vip_support_role( $user->ID ) ) ) {
 			$revoked = $this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
 			// @TODO Abstract this into an UNVERIFY method
 			$this->mark_user_email_unverified( $user_id );
@@ -669,7 +679,7 @@ class User {
 			return;
 		}
 
-		// phpcs:disable Squiz.Classes.SelfMemberReference.NotUsed -- Keep the revocation predicates bound to User without late static dispatch.
+		// phpcs:disable Squiz.Classes.SelfMemberReference.NotUsed -- Use explicit class references for SonarCloud without switching to late static dispatch.
 		// Retry network revocation for inactive Support users even if lockout masks their privileges.
 		if ( User::user_has_vip_support_role( $user->ID, false ) ) {
 			$revoked = self::revoke_support_super_admin_and_log_failure( $user );
@@ -714,8 +724,9 @@ class User {
 	protected function send_verification_email( $user_id ) {
 		// @FIXME: Should the verification code expire?
 
-
+		$previous_data     = get_user_meta( $user_id, self::META_VERIFICATION_DATA, true );
 		$verification_code = $this->get_user_email_verification_code( $user_id );
+		$pending_data      = get_user_meta( $user_id, self::META_VERIFICATION_DATA, true );
 
 		$user = new WP_User( $user_id );
 		$hash = $this->create_check_hash( $user_id, $verification_code, $user->user_email );
@@ -742,7 +753,11 @@ class User {
 		$subject = sprintf( __( 'Email verification for %s', 'vip-support' ), get_bloginfo( 'name' ) );
 
 		// phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.wp_mail_wp_mail
-		wp_mail( $user->user_email, $subject, $message );
+		$sent = wp_mail( $user->user_email, $subject, $message );
+		if ( ! $sent && $pending_data && $pending_data !== $previous_data ) {
+			// Allow another attempt without invalidating a previously issued link on a failed resend.
+			delete_user_meta( $user_id, self::META_VERIFICATION_DATA, $pending_data );
+		}
 	}
 
 	/**
@@ -883,9 +898,25 @@ class User {
 	protected static function has_vip_support_role_on_any_site( $user_id ) {
 		global $wpdb;
 
+		$candidates  = [];
+		$key_pattern = '/^' . preg_quote( $wpdb->base_prefix, '/' ) . '(?:[0-9]+_)?capabilities$/D';
+		foreach ( get_user_meta( $user_id ) as $key => $values ) {
+			if ( ! preg_match( $key_pattern, $key ) ) {
+				continue;
+			}
+
+			$caps = maybe_unserialize( $values[0] ?? '' );
+			if ( is_array( $caps ) && ( ! empty( $caps[ Role::VIP_SUPPORT_ROLE ] ) || ! empty( $caps[ Role::VIP_SUPPORT_INACTIVE_ROLE ] ) ) ) {
+				$candidates[ $key ] = true;
+			}
+		}
+
+		if ( ! $candidates ) {
+			return false;
+		}
+
 		foreach ( array_keys( get_blogs_of_user( $user_id, true ) ) as $site_id ) {
-			$caps = get_user_meta( $user_id, $wpdb->get_blog_prefix( $site_id ) . 'capabilities', true );
-			if ( ! empty( $caps[ Role::VIP_SUPPORT_ROLE ] ) || ! empty( $caps[ Role::VIP_SUPPORT_INACTIVE_ROLE ] ) ) {
+			if ( isset( $candidates[ $wpdb->get_blog_prefix( $site_id ) . 'capabilities' ] ) ) {
 				return true;
 			}
 		}
@@ -1049,14 +1080,19 @@ class User {
 
 		global $super_admins;
 
-		if ( ! $user->exists()
-			|| ( isset( $super_admins ) && in_array( $user->user_login, (array) $super_admins, true ) )
-			|| ! self::revoke_stored_super_admin( $user, get_current_network_id() )
-		) {
-			return new WP_Error( 'support-super-admin-revoke-failed', 'Could not confirm VIP Support super-admin revocation.' );
+		if ( ! $user->exists() ) {
+			return self::revocation_error( 'The user does not exist.' );
 		}
 
-		return true;
+		if ( isset( $super_admins ) && in_array( $user->user_login, (array) $super_admins, true ) ) {
+			return self::revocation_error( 'The network grant is configured through the super-admin override.' );
+		}
+
+		return self::revoke_stored_super_admin( $user, get_current_network_id() );
+	}
+
+	private static function revocation_error( string $reason ): WP_Error {
+		return new WP_Error( 'support-super-admin-revoke-failed', 'Could not confirm VIP Support super-admin revocation: ' . $reason );
 	}
 
 	/**
@@ -1064,9 +1100,9 @@ class User {
 	 *
 	 * @param WP_User $user VIP Support user.
 	 * @param int     $network_id Current network ID.
-	 * @return bool Whether revocation was confirmed.
+	 * @return true|WP_Error Whether revocation was confirmed.
 	 */
-	private static function revoke_stored_super_admin( WP_User $user, int $network_id ): bool {
+	private static function revoke_stored_super_admin( WP_User $user, int $network_id ) {
 		global $wpdb;
 
 		if ( method_exists( $wpdb, 'send_reads_to_masters' ) ) {
@@ -1080,14 +1116,18 @@ class User {
 		) );
 
 		if ( $wpdb->last_error || count( $rows ) > 1 ) {
-			return false;
+			return self::revocation_error( 'Could not read a unique stored network administrator list.' );
 		}
 
 		$row = $rows[0] ?? null;
 		// WordPress defaults to the login 'admin' if the option does not exist.
 		$admins = $row ? maybe_unserialize( $row->meta_value ) : [ 'admin' ];
 
-		return is_array( $admins ) && self::apply_super_admin_revocation( $user, $network_id, $row, $admins );
+		if ( ! is_array( $admins ) ) {
+			return self::revocation_error( 'The stored network administrator list is invalid.' );
+		}
+
+		return self::apply_super_admin_revocation( $user, $network_id, $row, $admins );
 	}
 
 	/**
@@ -1097,28 +1137,29 @@ class User {
 	 * @param int          $network_id Current network ID.
 	 * @param object|null  $row Stored option row, if present.
 	 * @param array        $admins Super-admin logins from the snapshot.
-	 * @return bool Whether revocation was confirmed.
+	 * @return true|WP_Error Whether revocation was confirmed.
 	 */
-	private static function apply_super_admin_revocation( WP_User $user, int $network_id, ?object $row, array $admins ): bool {
+	private static function apply_super_admin_revocation( WP_User $user, int $network_id, ?object $row, array $admins ) {
 		$remaining = array_filter( $admins, static function ( $login ) use ( $user ) {
 			return $login !== $user->user_login;
 		} );
 		$changed   = $remaining !== $admins;
 
-		if ( $changed && ! self::write_super_admin_revocation( $user, $row, $remaining ) ) {
-			return false;
+		if ( $changed ) {
+			$result = self::write_super_admin_revocation( $user, $row, $remaining );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
 		}
 
-		// An earlier attempt may have updated storage but failed to invalidate the cached list.
-		if ( ! self::clear_revoked_super_admin_cache( $network_id, $user->user_login ) ) {
-			return false;
-		}
+		$cache_cleared = self::clear_revoked_super_admin_cache( $network_id, $user->user_login );
 
+		// Notify listeners of the stored change once. A retry only confirms cache invalidation.
 		if ( $changed ) {
 			do_action( 'revoked_super_admin', $user->ID );
 		}
 
-		return true;
+		return $cache_cleared ? true : self::revocation_error( 'Could not clear the cached network administrator grant.' );
 	}
 
 	/**
@@ -1127,11 +1168,11 @@ class User {
 	 * @param WP_User     $user VIP Support user.
 	 * @param object|null $row Stored option row, if present.
 	 * @param array       $remaining Logins to keep.
-	 * @return bool Whether the update affected the expected row.
+	 * @return true|WP_Error Whether the update affected the expected row.
 	 */
-	private static function write_super_admin_revocation( WP_User $user, ?object $row, array $remaining ): bool {
+	private static function write_super_admin_revocation( WP_User $user, ?object $row, array $remaining ) {
 		if ( ! $row || get_site_option( 'admin_email' ) === $user->user_email ) {
-			return false;
+			return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
 		}
 
 		global $wpdb;
@@ -1148,7 +1189,7 @@ class User {
 			$row->meta_value
 		) );
 
-		return 1 === $updated;
+		return 1 === $updated ? true : self::revocation_error( 'The stored list changed concurrently or the update failed.' );
 	}
 
 	/**
