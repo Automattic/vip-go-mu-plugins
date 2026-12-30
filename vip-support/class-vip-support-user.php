@@ -543,7 +543,8 @@ class User {
 		$pending_registration = isset( $this->pending_support_registrations[ $user_id ] );
 		unset( $this->pending_support_registrations[ $user_id ] );
 
-		if ( self::is_a8c_email( $user->user_email ) && ( $pending_registration || self::user_has_vip_support_role( $user->ID ) ) ) {
+		// phpcs:ignore Squiz.Classes.SelfMemberReference.NotUsed -- Keep registration checks bound to this class, not subclass overrides.
+		if ( User::is_a8c_email( $user->user_email ) && ( $pending_registration || User::user_has_vip_support_role( $user->ID ) ) ) {
 			$revoked = $this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
 			// @TODO Abstract this into an UNVERIFY method
 			$this->mark_user_email_unverified( $user_id );
@@ -1081,14 +1082,14 @@ class User {
 		global $super_admins;
 
 		if ( ! $user->exists() ) {
-			return self::revocation_error( 'The user does not exist.' );
+			$reason = 'The user does not exist.';
+		} elseif ( isset( $super_admins ) && in_array( $user->user_login, (array) $super_admins, true ) ) {
+			$reason = 'The network grant is configured through the super-admin override.';
+		} else {
+			return self::revoke_stored_super_admin( $user, get_current_network_id() );
 		}
 
-		if ( isset( $super_admins ) && in_array( $user->user_login, (array) $super_admins, true ) ) {
-			return self::revocation_error( 'The network grant is configured through the super-admin override.' );
-		}
-
-		return self::revoke_stored_super_admin( $user, get_current_network_id() );
+		return self::revocation_error( $reason );
 	}
 
 	private static function revocation_error( string $reason ): WP_Error {
