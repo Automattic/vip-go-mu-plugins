@@ -41,7 +41,7 @@ If you need to update one of them, use its upstream workflow instead of ad-hoc e
 - WordPress + MySQL.
 - Memcached/object-cache path (see `.devcontainer/docker-compose.yml` and `drop-ins/wp-memcached/`).
 - Optional Elasticsearch-dependent paths (search and e2e env setup).
-- Optional external APIs behind config constants (Akismet, Twilio, purge APIs, SMTP).
+- Optional external APIs behind config constants (Akismet, VIP Auth, purge APIs, SMTP).
 
 ## Next docs
 
@@ -103,6 +103,12 @@ that a provider accepts the key or that a newly saved assignment has propagated.
 `wpcom-vip-two-factor/is-jetpack-sso.php` attaches `vip_jetpack_sso` and `vip_jetpack_sso_two_step` to the WordPress session created after `jetpack_sso_handle_login`. Only that user's first newly created session receives the flags; subsequent password sessions do not inherit them. The predicates return the current user ID or `false` and read metadata only from that user's valid authentication or logged-in cookie session. Two-step status requires both flags. Expiry and revocation follow the WordPress session.
 
 Legacy SSO marker cookies are ignored. Existing sessions remain logged in but need a fresh Jetpack SSO login to receive the metadata and regain the WordPress.com two-step exemption. Users without local two-factor configured can have capabilities restricted until then. The exemption continues to follow the positive WordPress.com `two_step_enabled` result; this change does not alter the separate `jetpack_sso_accept_wpcom_2fa` local-challenge policy.
+
+## SMS two-factor codes
+
+`wpcom-vip-two-factor/sms-provider.php` sends and checks codes through VIP Auth (`class-vip-auth-code-service.php`). It needs a URL and a token in `site['vip-auth-2fa-code']` of `VIP_SERVICES_AUTH_TOKENS`, and the ID of the site in `VIP_GO_APP_ID`; without them, the SMS provider is not registered. Only one code per user is sent at a time, so a slow send can't replace the challenge of a newer code.
+
+Codes for unverified numbers are limited per user, number and site.
 
 ## Tracks private IPv4 policy
 

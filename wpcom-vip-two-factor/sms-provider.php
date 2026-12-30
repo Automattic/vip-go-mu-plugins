@@ -1,14 +1,8 @@
 <?php
 
-if ( file_exists( __DIR__ . '/twilio/interface-two-factor-twilio-sms.php' ) ) {
-	require_once __DIR__ . '/twilio/interface-two-factor-twilio-sms.php';
-}
-if ( file_exists( __DIR__ . '/twilio/class-two-factor-twilio-sms-api.php' ) ) {
-	require_once __DIR__ . '/twilio/class-two-factor-twilio-sms-api.php';
-}
-if ( file_exists( __DIR__ . '/twilio/class-two-factor-twilio-verify-api.php' ) ) {
-	require_once __DIR__ . '/twilio/class-two-factor-twilio-verify-api.php';
-}
+use Automattic\VIP\Two_Factor\VIP_Auth_Code_Service;
+
+require_once __DIR__ . '/class-vip-auth-code-service.php';
 
 /**
  * Class for creating an sms provider.
@@ -21,7 +15,15 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 
 	const SMS_CONFIGURED_META_KEY = '_vip_two_factor_sms_configured';
 
-	const QATAR_PHONE_REGEX = '/^\+?974[3-7]\d{7}$/';
+	// Shown on the next load of the profile, since saving it redirects.
+	const PROFILE_ERROR_TRANSIENT_PREFIX = 'vip_two_factor_sms_error_';
+
+	/**
+	 * Why the last code could not be checked, for the login form rendered in the same request.
+	 */
+	private ?string $verification_error = null;
+
+	private VIP_Auth_Code_Service $code_service;
 
 	public static function get_instance() {
 		static $instance;
@@ -33,29 +35,14 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	}
 
 	protected function __construct() {
+		$this->code_service = new VIP_Auth_Code_Service();
+
 		add_action( 'two_factor_user_options_' . __CLASS__, array( $this, 'user_options' ) );
 		// Before the Two Factor plugin saves enabled providers, so a number verified in the same request can be enabled.
 		add_action( 'personal_options_update', array( $this, 'user_options_update' ), 9 );
 		add_action( 'edit_user_profile_update', array( $this, 'user_options_update' ), 9 );
 		add_filter( 'update_user_metadata', array( $this, 'mark_unavailable_number_unverified_on_enable' ), 10, 4 );
 		parent::__construct();
-	}
-
-	/**
-	 * @param int         $user_id
-	 * @param string|null $phone Number to use instead of the stored one.
-	 * @return Two_Factor_Twilio_SMS
-	 */
-	public function get_sms_strategy( int $user_id, ?string $phone = null ): Two_Factor_Twilio_SMS {
-		$phone ??= get_user_meta( $user_id, self::PHONE_META_KEY, true );
-
-		if ( Two_Factor_Twilio_Verify_API::is_available() ) {
-			if ( preg_match( self::QATAR_PHONE_REGEX, $phone ) ) {
-				return new Two_Factor_Twilio_Verify_API( $user_id, $phone );
-			}
-		}
-
-		return new Two_Factor_Twilio_SMS_API( $user_id, $phone );
 	}
 
 	/**
@@ -68,19 +55,23 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	/**
 	 * Counts a code about to be sent, and returns whether that goes over a limit.
 	 *
-	 * @param WP_User $user User the code is for.
+	 * @param WP_User     $user  User the code is for.
+	 * @param string|null $phone Number the code is for, instead of the stored one.
 	 */
-	private function is_send_limited( WP_User $user ): bool {
-		// Cache key => codes allowed, seconds they are counted for.
-		$limits = [ "sms_user:{$user->ID}" => [ 5, 10 * MINUTE_IN_SECONDS ] ];
-
-		// Codes for verified numbers don't count towards the shared limits, so using those up can't block other users' logins.
-		if ( ! $this->is_available_for_user( $user ) ) {
-			$phone = preg_replace( '/\D/', '', get_user_meta( $user->ID, self::PHONE_META_KEY, true ) );
-
-			$limits[ "sms_number:$phone" ] = [ 5, HOUR_IN_SECONDS ];
-			$limits['sms_site']            = [ 45, HOUR_IN_SECONDS ];
+	private function is_send_limited( WP_User $user, ?string $phone ): bool {
+		// Only unverified numbers are limited here, so using up the shared limits can't block other users' logins.
+		if ( $this->is_available_for_user( $user ) ) {
+			return false;
 		}
+
+		$phone = preg_replace( '/\D/', '', $phone ?? get_user_meta( $user->ID, self::PHONE_META_KEY, true ) );
+
+		// Cache key => codes allowed, seconds they are counted for.
+		$limits = [
+			"sms_user:{$user->ID}" => [ 5, 10 * MINUTE_IN_SECONDS ],
+			"sms_number:$phone"    => [ 5, HOUR_IN_SECONDS ],
+			'sms_site'             => [ 45, HOUR_IN_SECONDS ],
+		];
 
 		// Stops at the first limit reached, so one user's blocked requests don't use up the site's limit.
 		foreach ( $limits as $key => [ $limit, $window ] ) {
@@ -93,21 +84,32 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	}
 
 	/**
+	 * @param string $user_message What to tell the user.
+	 */
+	private function get_send_error( string $user_message ): WP_Error {
+		return new WP_Error( 'verification_failed', __( 'Failed to send verification code.', 'two-factor' ), $user_message );
+	}
+
+	/**
 	 * Generate and send the user token.
 	 *
-	 * @param WP_User $user WP_User object of the logged-in user.
+	 * @param WP_User     $user  WP_User object of the logged-in user.
+	 * @param string|null $phone Number to send the code to when verifying a new phone number, instead of the stored one.
 	 */
-	public function generate_and_send_token( $user ) {
-		// Over the limit, the last code sent stays valid.
-		if ( ! $this->is_send_limited( $user ) ) {
-			$strategy = $this->get_sms_strategy( $user->ID );
-			if ( ! is_wp_error( $strategy->send_code( $this->get_code() ) ) ) {
-				return;
-			}
-			$strategy->cleanup_verification_data();
+	public function generate_and_send_token( $user, ?string $phone = null ) {
+		if ( $this->is_send_limited( $user, $phone ) ) {
+			return $this->get_send_error( VIP_Auth_Code_Service::get_message( 'send', 'too_many_codes' ) );
 		}
 
-		return new WP_Error( 'verification_failed', __( 'Failed to send verification code.', 'two-factor' ) );
+		$result = $this->code_service->send( $user, $phone );
+		if ( is_wp_error( $result ) ) {
+			return $this->get_send_error( $result->get_error_message() );
+		}
+
+		// The login form may be rendered after a failed check and a new code, as when revalidating.
+		$this->verification_error = null;
+
+		return null;
 	}
 
 	/**
@@ -135,7 +137,9 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 		require_once ABSPATH . '/wp-admin/includes/template.php';
 		?>
 		<?php if ( is_wp_error( $send_result ) ) : ?>
-			<p><?php esc_html_e( 'A verification code could not be sent to the phone number associated with your account. Please try again later or use another method.', 'two-factor' ); ?></p>
+			<p><?php echo esc_html( $send_result->get_error_data() ); ?></p>
+		<?php elseif ( $this->verification_error ) : ?>
+			<p><?php echo esc_html( $this->verification_error ); ?></p>
 		<?php else : ?>
 			<p><?php esc_html_e( 'A verification code has been sent to the phone number associated with your account.', 'two-factor' ); ?></p>
 		<?php endif; ?>
@@ -150,18 +154,25 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	/**
 	 * Validates the users input token.
 	 *
-	 * @param WP_User     $user  WP_User object of the logged-in user.
-	 * @param string|null $phone Number the code has to be for, instead of the stored one.
+	 * @param WP_User $user WP_User object of the logged-in user.
 	 * @return boolean
 	 */
-	public function validate_authentication( $user, ?string $phone = null ) {
+	public function validate_authentication( $user ) {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce is not available
 		if ( ! isset( $user->ID ) || ! is_string( $_REQUEST['two-factor-sms-code'] ?? null ) ) {
 			return false;
 		}
 
 		$code = self::sanitize_code_from_request( 'two-factor-sms-code' );
-		return $code && $this->get_sms_strategy( $user->ID, $phone )->verify_code( $code );
+		if ( ! $code ) {
+			return false;
+		}
+
+		$result = $this->code_service->verify( $user, $code );
+
+		$this->verification_error = is_wp_error( $result ) ? $result->get_error_message() : null;
+
+		return true === $result;
 	}
 
 	/**
@@ -194,10 +205,17 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	 */
 	public function user_options( $user ) {
 		$sms        = get_user_meta( $user->ID, self::PHONE_META_KEY, true );
-		$is_pending = $this->get_sms_strategy( $user->ID )->has_pending_metadata();
+		$is_pending = $this->code_service->has_pending_metadata( $user );
+		$error      = get_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user->ID );
+		if ( $error ) {
+			delete_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user->ID );
+		}
 		wp_nonce_field( 'user_two_factor_sms_options', '_nonce_user_two_factor_sms_options', false );
 		?>
 		<div>
+			<?php if ( $error ) : ?>
+				<p><strong><?php echo esc_html( $error ); ?></strong></p>
+			<?php endif; ?>
 			<?php if ( $this->is_available_for_user( $user ) ) : ?>
 				Correctly configured for <?php echo esc_attr( $sms ); ?>.
 				<input type="submit" class="button" name="vip-two-factor-phone-delete"
@@ -253,16 +271,17 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 		$user = get_userdata( $user_id );
 
 		if ( isset( $_POST['vip-two-factor-phone-verify-code'] ) ) {
-			// The code is checked for the number that is flagged, even if another request changes the stored number meanwhile.
+			// Read before the check, so a number that another request saves during it isn't flagged as verified.
 			$phone = get_user_meta( $user_id, self::PHONE_META_KEY, true );
-			if ( $this->validate_authentication( $user, $phone ) ) {
+			if ( $this->validate_authentication( $user ) ) {
 				update_user_meta( $user_id, self::SMS_CONFIGURED_META_KEY, $phone );
+			} elseif ( $this->verification_error ) {
+				set_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user_id, $this->verification_error, MINUTE_IN_SECONDS );
 			}
 		}
 
-		// Pending codes are cleared before the number changes, since the stored number picks the strategy that holds them.
 		if ( isset( $_POST['vip-two-factor-phone-delete'] ) ) {
-			$this->get_sms_strategy( $user_id )->cleanup_verification_data();
+			$this->code_service->cleanup_verification_data( $user );
 			delete_user_meta( $user_id, self::SMS_CONFIGURED_META_KEY );
 			delete_user_meta( $user_id, self::PHONE_META_KEY );
 		}
@@ -273,14 +292,17 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 			$sms = filter_var( $_POST['vip-two-factor-phone'], FILTER_SANITIZE_NUMBER_FLOAT );
 			// Every profile save resubmits an unverified number, so only a changed number has to be verified again.
 			if ( get_user_meta( $user_id, self::PHONE_META_KEY, true ) !== $sms ) {
-				$this->get_sms_strategy( $user_id )->cleanup_verification_data();
+				$this->code_service->cleanup_verification_data( $user );
 				update_user_meta( $user_id, self::PHONE_META_KEY, $sms );
 				update_user_meta( $user_id, self::SMS_CONFIGURED_META_KEY, 0 );
 			}
 		}
 
 		if ( isset( $_POST['vip-two-factor-phone-send-code'] ) ) {
-			$this->generate_and_send_token( $user );
+			$result = $this->generate_and_send_token( $user, get_user_meta( $user_id, self::PHONE_META_KEY, true ) );
+			if ( is_wp_error( $result ) ) {
+				set_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user_id, $result->get_error_data(), MINUTE_IN_SECONDS );
+			}
 		}
 	}
 }
