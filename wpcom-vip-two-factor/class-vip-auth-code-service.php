@@ -82,7 +82,7 @@ class VIP_Auth_Code_Service {
 	 *                       Compare it with true, because a WP_Error is truthy.
 	 */
 	public function verify( WP_User $user, string $code ): bool|WP_Error {
-		if ( ! self::is_available() ) {
+		if ( ! static::is_available() ) {
 			return $this->log_and_get_error( 'verify', $user, 'not_configured', 0 );
 		}
 
