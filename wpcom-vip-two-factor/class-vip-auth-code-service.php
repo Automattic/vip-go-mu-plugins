@@ -25,7 +25,8 @@ class VIP_Auth_Code_Service {
 	private const UNUSABLE_CHALLENGE_ERRORS = [ 'invalid_challenge', 'challenge_expired' ];
 
 	// After these errors, no code was sent for sure. After others, like a timeout, it may still arrive.
-	private const NOT_SENT_ERRORS = [ 'invalid_recipient', 'code_not_sent' ];
+	// No code is sent after too_many_codes either, but it still counts, because the user has to wait anyway.
+	private const NOT_SENT_ERRORS = [ 'invalid_recipient', 'code_not_sent', 'not_configured', 'invalid_service_token', 'rest_rate_limit' ];
 
 	// Giving up too soon would lose the challenge of a code that still arrives.
 	private const TIMEOUT = 7;

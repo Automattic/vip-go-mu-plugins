@@ -984,6 +984,10 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 			// Response, verified flag, codes counted in the end for the user and the site, and for the number.
 			'invalid number'               => [ self::vip_auth_error( 400, 'invalid_recipient' ), '0', 1, 2 ],
 			'not sent'                     => [ self::vip_auth_error( 502, 'code_not_sent' ), '0', 1, 2 ],
+			'not configured'               => [ self::vip_auth_error( 500, 'not_configured' ), '0', 1, 2 ],
+			'token rejected'               => [ self::vip_auth_error( 401, 'invalid_service_token' ), '0', 1, 2 ],
+			'too many requests'            => [ self::vip_auth_error( 429, 'rest_rate_limit' ), '0', 1, 2 ],
+			'too many codes'               => [ self::vip_auth_error( 429, 'too_many_codes' ), '0', 2, 2 ],
 			'timeout, the code may arrive' => [ self::network_error(), '0', 2, 2 ],
 			'not sent, verified number'    => [ self::vip_auth_error( 502, 'code_not_sent' ), '1', 1, 1 ],
 		];
