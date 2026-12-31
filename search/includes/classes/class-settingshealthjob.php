@@ -394,10 +394,6 @@ class SettingsHealthJob {
 	 * @param int|bool $last_processed_id The ID of the last indexed object. Defaults false.
 	 */
 	public function build_new_index( $indexable_slug, $last_processed_id = false ) {
-		if ( false === $last_processed_id ) {
-			add_option( self::BUILD_LOCK_NAME, time() ); // Set lock for starting build.
-		}
-
 		$indexable = $this->indexables->get( $indexable_slug );
 		if ( ! $indexable ) {
 			$indexable = new WP_Error( 'indexable-not-found', sprintf( 'Indexable %s not found - is the feature active?', $indexable_slug ) );
@@ -416,9 +412,13 @@ class SettingsHealthJob {
 		}
 
 		if ( false === $last_processed_id ) {
-			// Only create new index version if it is a new build.
+			if ( ! add_option( self::BUILD_LOCK_NAME, time() ) ) {
+				return;
+			}
 			$new_version = $this->search->versioning->add_version( $indexable );
 			if ( is_wp_error( $new_version ) ) {
+				// No progress exists to resume. Let the next health check retry creation.
+				delete_option( self::BUILD_LOCK_NAME );
 				$message = sprintf(
 					'Application %s: An error occurred during adding new %s index on %s for shard requirements: %s',
 					FILES_CLIENT_SITE_ID,

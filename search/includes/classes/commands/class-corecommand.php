@@ -6,6 +6,9 @@ use WP_CLI;
 use WP_CLI\Utils;
 use ElasticPress\Elasticsearch;
 
+require_once __DIR__ . '/class-mappingpreflight.php';
+require_once __DIR__ . '/class-setupguard.php';
+
 /**
  * Core commands for interacting with VIP Search
  *
@@ -215,7 +218,29 @@ class CoreCommand {
 	}
 
 	/**
-	 * Index all posts for a site or network wide
+	 * WP_CLI::runcommand() only returns a child status when it buffers output.
+	 * Keep prompts, errors and progress live, including on large networks.
+	 */
+	private function run_site_index( array $assoc_args ): int {
+		Utils\check_proc_available( 'vip-search index' );
+		[, , $runtime] = WP_CLI::get_configurator()->parse_args( array_slice( $GLOBALS['argv'], 1 ) );
+		$command       = [ Utils\get_php_binary(), $GLOBALS['argv'][0], 'vip-search', 'index' ];
+		foreach ( $assoc_args + $runtime as $key => $values ) {
+			foreach ( (array) $values as $value ) {
+				$command[] = true === $value ? "--$key" : "--$key=$value";
+			}
+		}
+		// An argument vector avoids the shell. All three streams belong to the calling CLI.
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.system_calls_proc_open -- WP-CLI checks availability above.
+		$process = proc_open( $command, [ STDIN, STDOUT, STDERR ], $pipes );
+		return is_resource( $process ) ? proc_close( $process ) : 1;
+	}
+
+	/**
+	 * Index selected content for a site or network.
+	 *
+	 * Full indexing creates missing mappings and rebuilds recognized dynamic
+	 * mappings in a separate version. Use health validate-mappings to inspect first.
 	 *
 	 * ## OPTIONS
 	 *
@@ -321,30 +346,39 @@ class CoreCommand {
 				$sites = get_sites( [ 'fields' => 'ids' ] );
 			}
 
+			$failed_sites = [];
 			foreach ( $sites as $blog_id ) {
 				switch_to_blog( (int) $blog_id );
 				$assoc_args['url'] = home_url();
 				WP_CLI::line( "* Indexing blog {$blog_id}: {$assoc_args['url']}" );
-				WP_CLI::runcommand( 'vip-search index ' . Utils\assoc_args_to_str( $assoc_args ), [
-					'exit_error' => false,
-				] );
+				if ( 0 !== $this->run_site_index( $assoc_args ) ) {
+					$failed_sites[] = $blog_id;
+				}
 				Utils\wp_clear_object_cache();
 				restore_current_blog();
 			}
 
 			WP_CLI::line( WP_CLI::colorize( '%CRun took: ' . ( round( microtime( true ) - $start, 3 ) ) . '%n' ) );
+			if ( $failed_sites ) {
+				WP_CLI::error( 'Indexing failed for blog IDs ' . implode( ', ', $failed_sites ) . '.' );
+			}
 		} else {
 			$using_versions = $assoc_args['using-versions'] ?? false;
 			$skip_confirm   = isset( $assoc_args['skip-confirm'] ) && $assoc_args['skip-confirm'];
 
-			// Set up the version only for the site indexed here. Each child process above versions what it indexes, so a
-			// global indexable (e.g. users) is rebuilt by every child: redundant, but each rebuild is complete.
+			// Each child sets up its own versions and can also select global indexables.
 			$this->maybe_setup_index_version( $assoc_args );
+			$preflight = null;
+			$setup     = null;
+			if ( empty( $assoc_args['setup'] ) && ! $using_versions && ! isset( $assoc_args['version'] ) ) {
+				$preflight = new MappingPreflight( \Automattic\VIP\Search\Search::instance(), $assoc_args );
+			}
 
 			if ( isset( $assoc_args['setup'] ) && $assoc_args['setup'] ) {
+				$setup = new SetupGuard( \Automattic\VIP\Search\Search::instance(), ! empty( $assoc_args['version'] ) || $using_versions ? $this->parse_indexables( $assoc_args ) : [] );
 				self::confirm_destructive_operation( $assoc_args );
 			}
-			
+
 			// Unset our arguments since they don't exist in ElasticPress and causes
 			// an error for indexing operations exclusively for some reason.
 			unset( $assoc_args['version'] );
@@ -367,7 +401,29 @@ class CoreCommand {
 			);
 
 			array_unshift( $args, 'elasticpress', 'index' );
-			WP_CLI::run_command( $args, $assoc_args );
+			if ( $preflight ) {
+				$preflight->attach();
+			} elseif ( $setup ) {
+				$setup->attach();
+			}
+			try {
+				WP_CLI::run_command( $args, $assoc_args );
+				$result = $preflight ? $preflight->finish() : true;
+			} finally {
+				if ( $preflight ) {
+					$preflight->reset();
+				} elseif ( $setup ) {
+					$setup->reset();
+				}
+			}
+
+			if ( is_wp_error( $result ) ) {
+				WP_CLI::error( $result->get_error_message() );
+			}
+
+			if ( $preflight ) {
+				$preflight->report();
+			}
 
 			if ( $using_versions ) {
 				// resetting skip-confirm after it was cleared for elasticpress
@@ -388,7 +444,13 @@ class CoreCommand {
 	 */
 	public function put_mapping( $args, $assoc_args ) {
 		self::confirm_destructive_operation( $assoc_args );
-		$this->ep_command->put_mapping( $args, $assoc_args );
+		$guard = new SetupGuard( \Automattic\VIP\Search\Search::instance(), [] );
+		$guard->attach_standalone();
+		try {
+			$this->ep_command->put_mapping( $args, $assoc_args );
+		} finally {
+			$guard->reset();
+		}
 	}
 
 	/**

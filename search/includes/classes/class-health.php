@@ -8,6 +8,8 @@ use WP_Query;
 use WP_User_Query;
 use WP_Error;
 
+require_once __DIR__ . '/class-indexmapping.php';
+
 class Health {
 	const CONTENT_VALIDATION_BATCH_SIZE        = 300;
 	const CONTENT_VALIDATION_MAX_DIFF_SIZE     = 1000;
@@ -71,6 +73,25 @@ class Health {
 		$this->search        = $search;
 		$this->indexables    = \ElasticPress\Indexables::factory();
 		$this->elasticsearch = \ElasticPress\Elasticsearch::factory();
+	}
+
+	/** Inspect registered targets, including missing indices, without changing their mappings. */
+	public function inspect_mappings( array $slugs = [] ): array {
+		$inspector = new IndexMapping( $this->elasticsearch );
+		$results   = [];
+		foreach ( $this->indexables->get_all() as $indexable ) {
+			if ( $slugs && ! in_array( $indexable->slug, $slugs, true ) ) {
+				continue;
+			}
+			$result                      = $inspector->inspect( $indexable );
+			$results[ $indexable->slug ] = is_wp_error( $result ) ? [
+				'index'     => $indexable->get_index_name(),
+				'indexable' => $indexable->slug,
+				'status'    => 'error',
+				'reasons'   => [ $result->get_error_message() ],
+			] : $result;
+		}
+		return $results;
 	}
 
 	/**

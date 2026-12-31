@@ -6,6 +6,8 @@ use WP_CLI;
 use WP_Error;
 use WP_Post;
 
+require_once __DIR__ . '/class-indexmutationlock.php';
+
 class Search {
 	public const DEFAULT_ELASTICSEARCH_VERSION      = '7.5.1';
 	public const QUERY_COUNT_CACHE_KEY              = 'query_count';
@@ -1029,7 +1031,13 @@ class Search {
 			self::query_count_incr();
 		} else {
 			$args['timeout'] = $timeout;
-			$response        = wp_remote_request( $url, $args );
+			if ( 'delete_index' === $type || 'put_mapping' === $type ) {
+				$response = IndexMutationLock::run( static function () use ( $url, $args ) {
+					return wp_remote_request( $url, $args );
+				} );
+			} else {
+				$response = wp_remote_request( $url, $args );
+			}
 		}
 
 		$end_time = microtime( true );
