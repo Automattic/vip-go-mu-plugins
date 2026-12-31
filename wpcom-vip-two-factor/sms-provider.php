@@ -110,7 +110,7 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 		<?php endif; ?>
 	<p>
 		<label for="authcode"><?php esc_html_e( 'Verification Code:', 'two-factor' ); ?></label>
-		<input type="tel" name="two-factor-sms-code" id="authcode" class="input" value="" size="20" pattern="[0-9 ]*" />
+		<input type="tel" name="two-factor-sms-code" id="authcode" class="input" value="" size="20" pattern="[0-9 ]*" autofocus />
 	</p>
 		<?php
 		submit_button( __( 'Log In', 'two-factor' ) );
@@ -119,9 +119,6 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 		<input type="submit" class="button" name="<?php echo esc_attr( self::INPUT_NAME_RESEND_CODE ); ?>" value="<?php esc_attr_e( 'Resend Code', 'two-factor' ); ?>" formnovalidate />
 	</p>
 		<?php
-
-		// Focuses the code field.
-		wp_enqueue_script( 'two-factor-login' );
 
 		// The first of two clicks would use up the code, but the browser would show the answer to the second one.
 		// The timeout is because the browser doesn't send the name of the button if it is already disabled.
