@@ -99,11 +99,18 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 	public function test_authentication_page_reports_send_result( array|WP_Error $response, string $expected_message ): void {
 		$user = $this->setup_user_with_phone( '+1234567890' );
 		$this->add_http_response_mock( self::VIP_AUTH_SEND_URL, $response );
+		// The header of the login page does this before the form is rendered.
+		Two_Factor_Core::login_enqueue_scripts();
 
 		ob_start();
 		Two_Factor_SMS::get_instance()->authentication_page( $user );
+		$page = ob_get_clean();
 
-		$this->assertStringContainsString( $expected_message, ob_get_clean() );
+		$this->assertStringContainsString( $expected_message, $page );
+		// The browser must not refuse a new code because of what was typed in the field.
+		$this->assertMatchesRegularExpression( '/<input[^>]+name="two-factor-sms-code-resend"[^>]+formnovalidate/', $page );
+		// Focuses the code field.
+		$this->assertTrue( wp_script_is( 'two-factor-login' ) );
 	}
 
 	public function test_validate_authentication_rejects_non_string_code(): void {
