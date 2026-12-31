@@ -233,8 +233,9 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	 * @param WP_User $user WP_User object of the logged-in user.
 	 */
 	public function user_options( $user ) {
-		$sms   = get_user_meta( $user->ID, self::PHONE_META_KEY, true );
-		$error = get_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user->ID );
+		$sms            = get_user_meta( $user->ID, self::PHONE_META_KEY, true );
+		$can_send_codes = VIP_Auth_Code_Service::is_available();
+		$error          = get_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user->ID );
 		if ( $error ) {
 			delete_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user->ID );
 		}
@@ -244,11 +245,13 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 			<?php if ( $error ) : ?>
 				<p><strong><?php echo esc_html( $error ); ?></strong></p>
 			<?php endif; ?>
+			<?php if ( ! $can_send_codes ) : ?>
+				<p><?php echo esc_html( VIP_Auth_Code_Service::get_message( 'send', 'not_configured' ) ); ?></p>
+			<?php endif; ?>
 			<?php if ( $this->is_available_for_user( $user ) ) : ?>
 				Correctly configured for <?php echo esc_attr( $sms ); ?>.
 				<?php $this->render_delete_button(); ?>
-			<?php elseif ( ! VIP_Auth_Code_Service::is_available() ) : ?>
-				<p><?php echo esc_html( VIP_Auth_Code_Service::get_message( 'send', 'not_configured' ) ); ?></p>
+			<?php elseif ( ! $can_send_codes ) : ?>
 				<?php if ( $sms ) : ?>
 					<?php $this->render_delete_button(); ?>
 				<?php endif; ?>

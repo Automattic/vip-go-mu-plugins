@@ -685,21 +685,21 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 	}
 
 	public function data_profile_without_a_token(): array {
-		// Number, verified flag, whether a code is pending, expected text, whether the number can be deleted.
+		// Number, verified flag, whether a code is pending, whether the number is shown as configured, whether it can be deleted.
 		return [
-			'no number'                       => [ '', '', false, 'not available on this site', false ],
-			'unverified number'               => [ '+1234567890', '0', false, 'not available on this site', true ],
-			'unverified number, code pending' => [ '+1234567890', '0', true, 'not available on this site', true ],
-			'verified number'                 => [ '+1234567890', '1', false, 'Correctly configured', true ],
+			'no number'                       => [ '', '', false, false, false ],
+			'unverified number'               => [ '+1234567890', '0', false, false, true ],
+			'unverified number, code pending' => [ '+1234567890', '0', true, false, true ],
+			'verified number'                 => [ '+1234567890', '1', false, true, true ],
 		];
 	}
 
 	/**
-	 * Without a token no number can be set up, but one that is saved can still be deleted.
+	 * Without a token the profile says that SMS isn't available. No number can be set up, but one that is saved can still be deleted.
 	 *
 	 * @dataProvider data_profile_without_a_token
 	 */
-	public function test_profile_hides_the_setup_form_without_a_token( string $phone, string $configured, bool $is_pending, string $expected_text, bool $can_delete ): void {
+	public function test_profile_hides_the_setup_form_without_a_token( string $phone, string $configured, bool $is_pending, bool $is_configured, bool $can_delete ): void {
 		$user = $this->setup_user_with_phone( $phone, $configured );
 		if ( $is_pending ) {
 			$this->send_with_vip_auth( $user, 'challenge-1' );
@@ -708,7 +708,8 @@ class Test_Two_Factor_SMS_Provider extends WP_UnitTestCase {
 
 		$page = $this->render_profile( $user );
 
-		$this->assertStringContainsString( $expected_text, $page );
+		$this->assertStringContainsString( 'not available on this site', $page );
+		$this->assertSame( $is_configured, str_contains( $page, 'Correctly configured' ) );
 		$this->assertSame( $can_delete, str_contains( $page, 'vip-two-factor-phone-delete' ) );
 		$this->assertStringNotContainsString( 'type="tel"', $page );
 		$this->assertStringNotContainsString( 'vip-two-factor-phone-send-code', $page );
