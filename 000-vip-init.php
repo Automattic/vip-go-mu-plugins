@@ -104,6 +104,21 @@ if ( ! defined( 'A8C_PROXIED_REQUEST' ) ) {
 	define( 'A8C_PROXIED_REQUEST', false ); // phpcs:ignore WordPressVIPMinimum.Constants.RestrictedConstants.DefiningRestrictedConstant
 }
 
+// Show how the site sees the visitor's IP address, to check a reverse proxy setup.
+// The file check is for non-atomic deploys, which can deliver this file first.
+// Works on any path, as a site may only be reachable under a subdirectory.
+// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only output.
+if ( isset( $_GET['vip-ip-debug'] ) && in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) && file_exists( __DIR__ . '/lib/proxy/ip-debug.php' ) ) {
+	require_once __DIR__ . '/lib/proxy/ip-debug.php';
+
+	nocache_headers();
+	header( 'Cache-Control: private, no-store, max-age=0' ); // Older WordPress versions leave out private and no-store.
+	header( 'X-Robots-Tag: noindex, nofollow' );
+	header( 'Content-Type: text/plain' );
+	\Automattic\VIP\Proxy\render_ip_debug( A8C_PROXIED_REQUEST ); // phpcs:ignore WordPressVIPMinimum.Constants.RestrictedConstants.UsingRestrictedConstant -- Limits the internal details.
+	exit;
+}
+
 if ( ! defined( 'VIP_GO_ENV' ) ) {
 	/**
 	 * @constant VIP_GO_ENV The name of the current VIP Go environment. Falls back to `false`.
