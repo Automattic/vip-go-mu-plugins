@@ -15,6 +15,8 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 
 	const SMS_CONFIGURED_META_KEY = '_vip_two_factor_sms_configured';
 
+	const INPUT_NAME_RESEND_CODE = 'two-factor-sms-code-resend';
+
 	// Shown on the next load of the profile, since saving it redirects.
 	const PROFILE_ERROR_TRANSIENT_PREFIX = 'vip_two_factor_sms_error_';
 
@@ -22,6 +24,11 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	 * Why the last code could not be checked, for the login form rendered in the same request.
 	 */
 	private ?string $verification_error = null;
+
+	/**
+	 * Whether the submitted code is right, once pre_process_authentication() has checked it. Null if it hasn't.
+	 */
+	private ?bool $is_code_valid = null;
 
 	private VIP_Auth_Code_Service $code_service;
 
@@ -53,63 +60,14 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	}
 
 	/**
-	 * Counts a code about to be sent, and returns whether that goes over a limit.
-	 *
-	 * @param WP_User     $user  User the code is for.
-	 * @param string|null $phone Number the code is for, instead of the stored one.
-	 */
-	private function is_send_limited( WP_User $user, ?string $phone ): bool {
-		// Only unverified numbers are limited here, so using up the shared limits can't block other users' logins.
-		if ( $this->is_available_for_user( $user ) ) {
-			return false;
-		}
-
-		$phone = preg_replace( '/\D/', '', $phone ?? get_user_meta( $user->ID, self::PHONE_META_KEY, true ) );
-
-		// Cache key => codes allowed, seconds they are counted for.
-		$limits = [
-			"sms_user:{$user->ID}" => [ 5, 10 * MINUTE_IN_SECONDS ],
-			"sms_number:$phone"    => [ 5, HOUR_IN_SECONDS ],
-			'sms_site'             => [ 45, HOUR_IN_SECONDS ],
-		];
-
-		// Stops at the first limit reached, so one user's blocked requests don't use up the site's limit.
-		foreach ( $limits as $key => [ $limit, $window ] ) {
-			if ( _vip_count_rate_limit_event( $key, CACHE_GROUP_LOGIN_LIMIT, $window ) > $limit ) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	/**
-	 * @param string $user_message What to tell the user.
-	 */
-	private function get_send_error( string $user_message ): WP_Error {
-		return new WP_Error( 'verification_failed', __( 'Failed to send verification code.', 'two-factor' ), $user_message );
-	}
-
-	/**
 	 * Generate and send the user token.
 	 *
 	 * @param WP_User     $user  WP_User object of the logged-in user.
 	 * @param string|null $phone Number to send the code to when verifying a new phone number, instead of the stored one.
+	 * @return bool|WP_Error true on success, or WP_Error with a message for the user on failure.
 	 */
 	public function generate_and_send_token( $user, ?string $phone = null ) {
-		if ( $this->is_send_limited( $user, $phone ) ) {
-			return $this->get_send_error( VIP_Auth_Code_Service::get_message( 'send', 'too_many_codes' ) );
-		}
-
-		$result = $this->code_service->send( $user, $phone );
-		if ( is_wp_error( $result ) ) {
-			return $this->get_send_error( $result->get_error_message() );
-		}
-
-		// The login form may be rendered after a failed check and a new code, as when revalidating.
-		$this->verification_error = null;
-
-		return null;
+		return $this->code_service->send( $user, $phone );
 	}
 
 	/**
@@ -128,20 +86,27 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 		$provider = sanitize_text_field( $_GET['provider'] ?? '' );
 		$method   = sanitize_text_field( $_SERVER['REQUEST_METHOD'] ?? '' );
 
-		$send_result = null;
-		if ( ( 'POST' === $method && 'validate_2fa' !== $action ) || ( 'GET' === $method || 'Two_Factor_SMS' === $provider ) ) {
-			$send_result = $this->generate_and_send_token( $user );
+		$error  = $this->verification_error;
+		$result = null;
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce is not available
+		$is_resend = isset( $_REQUEST[ self::INPUT_NAME_RESEND_CODE ] );
+		// After a code that was wrong or could not be checked, the user can try again while the last one sent can still be used.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce is not available
+		$can_retry = isset( $_REQUEST['two-factor-sms-code'] ) && $this->code_service->has_pending_code( $user );
+		if ( $is_resend || ( ! $can_retry && ( ( 'POST' === $method && 'validate_2fa' !== $action ) || ( 'GET' === $method || 'Two_Factor_SMS' === $provider ) ) ) ) {
+			$result = $this->generate_and_send_token( $user );
+			$error  = is_wp_error( $result ) ? $result->get_error_message() : null;
 		}
 
 		// Including template.php for submit_button()
 		require_once ABSPATH . '/wp-admin/includes/template.php';
 		?>
-		<?php if ( is_wp_error( $send_result ) ) : ?>
-			<p><?php echo esc_html( $send_result->get_error_data() ); ?></p>
-		<?php elseif ( $this->verification_error ) : ?>
-			<p><?php echo esc_html( $this->verification_error ); ?></p>
-		<?php else : ?>
+		<?php if ( $error ) : ?>
+			<p><?php echo esc_html( $error ); ?></p>
+		<?php elseif ( $result ) : ?>
 			<p><?php esc_html_e( 'A verification code has been sent to the phone number associated with your account.', 'two-factor' ); ?></p>
+		<?php else : ?>
+			<p><?php esc_html_e( 'Enter the last verification code sent to the phone number associated with your account.', 'two-factor' ); ?></p>
 		<?php endif; ?>
 	<p>
 		<label for="authcode"><?php esc_html_e( 'Verification Code:', 'two-factor' ); ?></label>
@@ -149,6 +114,55 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	</p>
 		<?php
 		submit_button( __( 'Log In', 'two-factor' ) );
+		?>
+	<p>
+		<input type="submit" class="button" name="<?php echo esc_attr( self::INPUT_NAME_RESEND_CODE ); ?>" value="<?php esc_attr_e( 'Resend Code', 'two-factor' ); ?>" />
+	</p>
+		<?php
+
+		// The first of two clicks would use up the code, but the browser would show the answer to the second one.
+		// The timeout is because the browser doesn't send the name of the button if it is already disabled.
+		wp_print_inline_script_tag( <<<'JS'
+			( ( form ) => form.addEventListener( 'submit', () => setTimeout( () => {
+				form.querySelectorAll( '[type="submit"]' ).forEach( ( button ) => {
+					button.disabled = true;
+				} );
+			} ) ) )( document.currentScript.closest( 'form' ) );
+			JS );
+	}
+
+	/**
+	 * Checks the code before the Two Factor plugin asks for the result, to stop there if it can't be checked.
+	 *
+	 * The plugin counts every code that validate_authentication() refuses as a wrong one, and resets the user's password
+	 * after too many. An outage must not count.
+	 *
+	 * @param WP_User $user WP_User object of the logged-in user.
+	 * @return boolean True to show the form again, with the reason, without counting the attempt.
+	 */
+	public function pre_process_authentication( $user ) {
+		$this->is_code_valid = null;
+
+		// authentication_page() sends the new code.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The plugin checks the nonce before calling this method.
+		if ( isset( $_REQUEST[ self::INPUT_NAME_RESEND_CODE ] ) ) {
+			return true;
+		}
+
+		// The plugin does these two checks itself, but only after calling this method.
+		$is_post = 'POST' === sanitize_text_field( $_SERVER['REQUEST_METHOD'] ?? '' );
+		if ( ! $is_post || Two_Factor_Core::is_user_rate_limited( $user ) ) {
+			return false;
+		}
+
+		$result = $this->check_submitted_code( $user );
+		if ( is_wp_error( $result ) ) {
+			return true;
+		}
+
+		$this->is_code_valid = $result;
+
+		return false;
 	}
 
 	/**
@@ -158,8 +172,22 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	 * @return boolean
 	 */
 	public function validate_authentication( $user ) {
+		// An approved code can't be checked twice, so use the result of pre_process_authentication() if there is one.
+		$result = $this->is_code_valid ?? $this->check_submitted_code( $user );
+
+		$this->is_code_valid = null;
+
+		return true === $result;
+	}
+
+	/**
+	 * @return bool|WP_Error Whether the submitted code is right, or WP_Error with a message for the user if it could not be checked.
+	 */
+	private function check_submitted_code( WP_User $user ): bool|WP_Error {
+		$this->verification_error = null;
+
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce is not available
-		if ( ! isset( $user->ID ) || ! is_string( $_REQUEST['two-factor-sms-code'] ?? null ) ) {
+		if ( ! is_string( $_REQUEST['two-factor-sms-code'] ?? null ) ) {
 			return false;
 		}
 
@@ -169,10 +197,11 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 		}
 
 		$result = $this->code_service->verify( $user, $code );
+		if ( is_wp_error( $result ) ) {
+			$this->verification_error = $result->get_error_message();
+		}
 
-		$this->verification_error = is_wp_error( $result ) ? $result->get_error_message() : null;
-
-		return true === $result;
+		return $result;
 	}
 
 	/**
@@ -204,9 +233,8 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 	 * @param WP_User $user WP_User object of the logged-in user.
 	 */
 	public function user_options( $user ) {
-		$sms        = get_user_meta( $user->ID, self::PHONE_META_KEY, true );
-		$is_pending = $this->code_service->has_pending_metadata( $user );
-		$error      = get_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user->ID );
+		$sms   = get_user_meta( $user->ID, self::PHONE_META_KEY, true );
+		$error = get_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user->ID );
 		if ( $error ) {
 			delete_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user->ID );
 		}
@@ -218,15 +246,18 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 			<?php endif; ?>
 			<?php if ( $this->is_available_for_user( $user ) ) : ?>
 				Correctly configured for <?php echo esc_attr( $sms ); ?>.
-				<input type="submit" class="button" name="vip-two-factor-phone-delete"
-					value="<?php esc_attr_e( 'Delete', 'two-factor' ); ?>"/>
-			<?php elseif ( $is_pending ) : ?>
+				<?php $this->render_delete_button(); ?>
+			<?php elseif ( ! VIP_Auth_Code_Service::is_available() ) : ?>
+				<p><?php echo esc_html( VIP_Auth_Code_Service::get_message( 'send', 'not_configured' ) ); ?></p>
+				<?php if ( $sms ) : ?>
+					<?php $this->render_delete_button(); ?>
+				<?php endif; ?>
+			<?php elseif ( $this->code_service->has_pending_code( $user ) ) : ?>
 				<p>
 					Verification code has been sent to <?php echo esc_attr( $sms ); ?>
 					<input type="submit" class="button" name="vip-two-factor-phone-send-code"
 						value="<?php esc_attr_e( 'Resend', 'two-factor' ); ?>"/>
-					<input type="submit" class="button" name="vip-two-factor-phone-delete"
-						value="<?php esc_attr_e( 'Delete', 'two-factor' ); ?>"/>
+					<?php $this->render_delete_button(); ?>
 				</p>
 				<label>Verification Code:
 					<input name="two-factor-sms-code"/>
@@ -244,6 +275,13 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 					SMS messages are correctly sent.</p>
 			<?php endif; ?>
 		</div>
+		<?php
+	}
+
+	private function render_delete_button(): void {
+		?>
+		<input type="submit" class="button" name="vip-two-factor-phone-delete"
+			value="<?php esc_attr_e( 'Delete', 'two-factor' ); ?>"/>
 		<?php
 	}
 
@@ -268,20 +306,22 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 			return;
 		}
 		check_admin_referer( 'user_two_factor_sms_options', '_nonce_user_two_factor_sms_options' );
-		$user = get_userdata( $user_id );
+		$user  = get_userdata( $user_id );
+		$error = null;
 
 		if ( isset( $_POST['vip-two-factor-phone-verify-code'] ) ) {
 			// Read before the check, so a number that another request saves during it isn't flagged as verified.
-			$phone = get_user_meta( $user_id, self::PHONE_META_KEY, true );
-			if ( $this->validate_authentication( $user ) ) {
+			$phone  = get_user_meta( $user_id, self::PHONE_META_KEY, true );
+			$result = $this->check_submitted_code( $user );
+			if ( true === $result ) {
 				update_user_meta( $user_id, self::SMS_CONFIGURED_META_KEY, $phone );
-			} elseif ( $this->verification_error ) {
-				set_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user_id, $this->verification_error, MINUTE_IN_SECONDS );
+			} else {
+				$error = is_wp_error( $result ) ? $result->get_error_message() : __( 'Invalid verification code.', 'two-factor' );
 			}
 		}
 
 		if ( isset( $_POST['vip-two-factor-phone-delete'] ) ) {
-			$this->code_service->cleanup_verification_data( $user );
+			$this->code_service->clear_pending_code( $user );
 			delete_user_meta( $user_id, self::SMS_CONFIGURED_META_KEY );
 			delete_user_meta( $user_id, self::PHONE_META_KEY );
 		}
@@ -292,17 +332,24 @@ class Two_Factor_SMS extends Two_Factor_Provider {
 			$sms = filter_var( $_POST['vip-two-factor-phone'], FILTER_SANITIZE_NUMBER_FLOAT );
 			// Every profile save resubmits an unverified number, so only a changed number has to be verified again.
 			if ( get_user_meta( $user_id, self::PHONE_META_KEY, true ) !== $sms ) {
-				$this->code_service->cleanup_verification_data( $user );
+				$this->code_service->clear_pending_code( $user );
 				update_user_meta( $user_id, self::PHONE_META_KEY, $sms );
 				update_user_meta( $user_id, self::SMS_CONFIGURED_META_KEY, 0 );
 			}
 		}
 
 		if ( isset( $_POST['vip-two-factor-phone-send-code'] ) ) {
-			$result = $this->generate_and_send_token( $user, get_user_meta( $user_id, self::PHONE_META_KEY, true ) );
+			$phone  = get_user_meta( $user_id, self::PHONE_META_KEY, true );
+			$result = $phone
+				? $this->generate_and_send_token( $user, $phone )
+				: new WP_Error( 'invalid_recipient', VIP_Auth_Code_Service::get_message( 'send', 'invalid_recipient' ) );
 			if ( is_wp_error( $result ) ) {
-				set_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user_id, $result->get_error_data(), MINUTE_IN_SECONDS );
+				$error = $result->get_error_message();
 			}
+		}
+
+		if ( $error ) {
+			set_transient( self::PROFILE_ERROR_TRANSIENT_PREFIX . $user_id, $error, MINUTE_IN_SECONDS );
 		}
 	}
 }

@@ -106,7 +106,7 @@ Legacy SSO marker cookies are ignored. Existing sessions remain logged in but ne
 
 ## SMS two-factor codes
 
-`wpcom-vip-two-factor/sms-provider.php` sends and checks codes through VIP Auth (`class-vip-auth-code-service.php`). It needs a URL and a token in `site['vip-auth-2fa-code']` of `VIP_SERVICES_AUTH_TOKENS`, and the ID of the site in `VIP_GO_APP_ID`; without them, the SMS provider is not registered. Only one code per user is sent at a time, so a slow send can't replace the challenge of a newer code.
+`wpcom-vip-two-factor/sms-provider.php` sends and checks codes through VIP Auth (`class-vip-auth-code-service.php`). It needs a URL and a token in `site['vip-auth-2fa-code']` of `VIP_SERVICES_AUTH_TOKENS`, and the ID of the site in `VIP_GO_APP_ID`; without them, no code can be sent. On VIP, the SMS provider is registered anyway, so users with SMS see an error when they log in instead of skipping the second factor, and the profile says that SMS isn't available instead of asking for a number. Elsewhere, it is not registered. Only one code per user is sent at a time, so a slow send can't replace the challenge of a newer code. If a code can't be checked, for example during an outage, the login form shows why and the attempt doesn't count as a wrong code.
 
 Codes for unverified numbers are limited per user, number and site.
 
