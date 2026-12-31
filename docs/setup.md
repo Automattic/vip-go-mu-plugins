@@ -42,7 +42,7 @@ Do not commit secrets. Define sensitive constants in environment-specific config
 Common secret-backed constants used by this repo:
 
 - `WPCOM_API_KEY` (Akismet)
-- `TWILIO_SID`, `TWILIO_SECRET`, `VIP_TWILIO_VERIFY_SERVICE_SID` (2FA providers)
+- `VIP_SERVICES_AUTH_TOKENS` (VIP Auth token for SMS 2FA codes)
 - `VIP_SMTP_ENABLED`, `VIP_SMTP_USERNAME`, `VIP_SMTP_PASSWORD` (SMTP)
 - `VIP_GO_AUTH_COOKIE_KEY`, `VIP_GO_AUTH_COOKIE_IV` (vary-cache encryption)
 - `EDGE_CACHE_PURGE_CLIENT_TOKEN`, `PURGE_SERVER_TYPE`, `PURGE_BATCH_SERVER_URL` (cache purge)

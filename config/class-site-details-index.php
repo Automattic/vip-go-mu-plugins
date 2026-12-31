@@ -4,7 +4,10 @@ namespace Automattic\VIP\Config;
 
 use Automattic\VIP\Integrations\ConnectorControlsIntegration;
 use Automattic\VIP\Integrations\IntegrationsSingleton;
+use Automattic\VIP\Utils\Service_Tokens;
 use Automattic\VIP\WP_Parsely_Integration\Parsely_Loader_Info as ParselyInfo;
+
+require_once __DIR__ . '/../lib/utils/class-service-tokens.php';
 
 class Site_Details_Index {
 	/**
@@ -495,23 +498,16 @@ class Site_Details_Index {
 	 * Sends sync data to the service.
 	 */
 	private function send_sync( $endpoint, $body ) {
-		if ( ! defined( 'VIP_SERVICES_AUTH_TOKENS' ) || empty( VIP_SERVICES_AUTH_TOKENS ) ) {
+		$service = Service_Tokens::get_for_site( 'vip-site-details' );
+		if ( null === $service ) {
 			return false;
 		}
 
-		$auth_tokens = json_decode( base64_decode( VIP_SERVICES_AUTH_TOKENS ), true );
-
-		$url   = $auth_tokens['site']['vip-site-details']['url'] ?? null;
-		$token = $auth_tokens['site']['vip-site-details']['token'] ?? null;
-		if ( ! $url || ! $token ) {
-			return false;
-		}
-
-		$response = vip_safe_wp_remote_request( rtrim( $url, '/' ) . $endpoint, false, 3, 5, 10, [
+		$response = vip_safe_wp_remote_request( $service['url'] . $endpoint, false, 3, 5, 10, [
 			'method'  => 'PUT',
 			'body'    => wp_json_encode( $body ),
 			'headers' => array(
-				'Authorization' => 'Bearer ' . $token,
+				'Authorization' => 'Bearer ' . $service['token'],
 				'Content-Type'  => 'application/json',
 			),
 		] );
