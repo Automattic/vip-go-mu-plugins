@@ -302,14 +302,14 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 	/**
 	 * @dataProvider get_body_index_cases
 	 */
-	public function test__query_body_index_validation( string $query, int $expected_status ): void {
+	public function test__query_body_index_validation( string $query, int $expected_status, ?string $expected_code = null ): void {
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 		$query = strtr( $query, [
 			'{own}'     => 'vip-' . FILES_CLIENT_SITE_ID . '-post-' . get_current_blog_id(),
 			'{foreign}' => 'vip-' . FILES_CLIENT_SITE_ID . '0-post-1',
 		] );
 
-		$this->assert_query_dispatch( $query, $expected_status );
+		$this->assert_query_dispatch( $query, $expected_status, $expected_code );
 	}
 
 	public static function get_body_index_cases(): array {
@@ -392,6 +392,49 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 				'{"highlight":{"fields":{"text":{"highlight_query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}',
 				403,
 			],
+			'foreign lookup in bool mustNot is rejected'   => [
+				'{"query":{"bool":{"mustNot":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}',
+				403,
+			],
+			'foreign lookup in global highlight query is rejected' => [
+				'{"highlight":{"highlight_query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}},"fields":{"text":{}}}}',
+				403,
+			],
+			'foreign lookup in ordered highlight fields is rejected' => [
+				'{"highlight":{"fields":[{"text":{}},{"title":{"highlight_query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}]}}',
+				403,
+			],
+			'local lookup in ordered highlight fields is forwarded' => [
+				'{"highlight":{"fields":[{"wrapper":{"highlight_query":{"terms":{"tags":{"index":"{own}","id":"1","path":"tags"}}}}}]}}',
+				200,
+			],
+			'foreign lookup in collapse inner hits highlight is rejected' => [
+				'{"collapse":{"field":"group","inner_hits":[{"name":"group_hits","highlight":{"fields":{"text":{"highlight_query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}}]}}',
+				403,
+			],
+			'foreign lookup in nested sort filter is rejected' => [
+				'{"sort":[{"items.rank":{"nested":{"path":"items","filter":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}]}',
+				403,
+			],
+			'unknown search body section is rejected'      => [
+				'{"unsupported_section":{}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'unknown query clause in a recognized filter is rejected' => [
+				'{"post_filter":{"unrecognized_query":{}}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'unknown nested sort option is rejected'       => [
+				'{"sort":[{"items.rank":{"nested":{"path":"items","unrecognized_option":{}}}}]}',
+				400,
+				'rest_unsupported_query',
+			],
+			'known nested sort filter is forwarded'        => [
+				'{"sort":[{"items.rank":{"nested":{"path":"items","filter":{"term":{"items.active":true}}}}}]}',
+				200,
+			],
 			'highlight field named wrapper is not an opaque query' => [
 				'{"highlight":{"fields":{"wrapper":{"type":"plain"}}}}',
 				200,
@@ -410,11 +453,13 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 			],
 			'opaque wrapper in pinned organic query is rejected' => [
 				'{"query":{"pinned":{"ids":["1"],"organic":{"wrapper":{"query":"e30="}}}}}',
-				403,
+				400,
+				'rest_unsupported_query',
 			],
 			'retriever trees are rejected rather than skipped' => [
 				'{"retriever":{"standard":{"query":{"terms":{"tags":{"index":"{foreign}","id":"1","path":"tags"}}}}}}',
-				403,
+				400,
+				'rest_unsupported_query',
 			],
 			'raw JSON preserves large numbers and treats string colons as data' => [
 				<<<'JSON'
@@ -474,7 +519,65 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 			],
 			'opaque wrapper containing a benign match-all query' => [
 				'{"query":{"wrapper":{"query":"eyJtYXRjaF9hbGwiOnt9fQ=="}}}',
-				403,
+				400,
+				'rest_unsupported_query',
+			],
+			'second-level field collapse is forwarded'     => [
+				'{"collapse":{"field":"group","inner_hits":{"name":"subgroups","collapse":{"field":"subgroup"}}}}',
+				200,
+			],
+			'unknown aggregation type is rejected'         => [
+				'{"aggs":{"example":{"unknown_aggregation":{}}}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'query must be an object rather than a list'   => [
+				'{"query":[]}',
+				400,
+				'rest_unsupported_query',
+			],
+			'malformed inner hit options are rejected'     => [
+				'{"collapse":{"field":"group","inner_hits":[false]}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'malformed ordered highlight fields are rejected' => [
+				'{"highlight":{"fields":["title"]}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'median absolute deviation aggregation is forwarded' => [
+				'{"aggs":{"spread":{"median_absolute_deviation":{"field":"price"}}}}',
+				200,
+			],
+			'nested query requires a single clause'        => [
+				'{"query":{"nested":{"path":"items","query":[{"match_all":{}}]}}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'empty highlight query is rejected'            => [
+				'{"highlight":{"highlight_query":{},"fields":{"title":{}}}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'rescore query cannot contain multiple clauses' => [
+				'{"rescore":{"query":{"rescore_query":{"match_all":{},"match_none":{}}}}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'collapse requires a field name'               => [
+				'{"collapse":{"field":3}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'ordinary phrase suggestion is forwarded'      => [
+				'{"suggest":{"text":"test","title":{"phrase":{"field":"title"}}}}',
+				200,
+			],
+			'opaque phrase collate templates are rejected' => [
+				'{"suggest":{"text":"test","title":{"phrase":{"field":"title","collate":{"query":{"source":"{}"}}}}}}',
+				400,
+				'rest_unsupported_query',
 			],
 			'non-object JSON'                              => [ '[]', 400 ],
 		];
@@ -510,7 +613,7 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 		];
 	}
 
-	private function assert_query_dispatch( string $query, int $expected_status ): void {
+	private function assert_query_dispatch( string $query, int $expected_status, ?string $expected_code = null ): void {
 		require_once __DIR__ . '/../../search/includes/functions/ep-get-query-log.php';
 		add_action( 'rest_api_init', '\\Automattic\\VIP\\Search\\Dev_Tools\\register_rest_routes' );
 		do_action( 'rest_api_init' );
@@ -542,7 +645,7 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 		if ( 200 === $expected_status ) {
 			$this->assertSame( [ [ $url, $query ] ], $dispatched );
 		} else {
-			$this->assertSame( 403 === $expected_status ? 'rest_forbidden_query_index' : 'rest_invalid_param', $response->get_data()['code'] );
+			$this->assertSame( $expected_code ?? ( 403 === $expected_status ? 'rest_forbidden_query_index' : 'rest_invalid_param' ), $response->get_data()['code'] );
 			$this->assertSame( [], $dispatched, 'Rejected queries must not reach the HTTP transport.' );
 		}
 	}

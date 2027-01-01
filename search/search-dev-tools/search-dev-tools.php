@@ -169,10 +169,13 @@ function validate_query_body_indexes( $body ): ?\WP_Error {
 	$allowed_indexes = [];
 	$index_error     = null;
 	foreach ( query_body_index_references( $query ) as $index ) {
+		if ( $index instanceof \WP_Error ) {
+			return $index;
+		}
 		if ( ! is_string( $index ) || ! preg_match( "#^$index_pattern$#D", $index ) || ( ! isset( $allowed_indexes[ $index ] ) && ! can_search_index( $index ) ) ) {
 			$index_error = new \WP_Error(
 				'rest_forbidden_query_index',
-				'The query contains an index reference that is not allowed or an encoded query.',
+				'The query contains an index reference that is not allowed.',
 				[ 'status' => 403 ]
 			);
 			break;
@@ -181,6 +184,15 @@ function validate_query_body_indexes( $body ): ?\WP_Error {
 	}
 
 	return $index_error;
+}
+
+/**
+ * Report a search structure that cannot be inspected for index references.
+ *
+ * @return \WP_Error
+ */
+function unsupported_search_body_error(): \WP_Error {
+	return new \WP_Error( 'rest_unsupported_query', 'The query contains an invalid or unsupported search structure.', [ 'status' => 400 ] );
 }
 
 /**
@@ -233,39 +245,212 @@ function count_query_body_members( $node ): int {
  * This is defense in depth, not a substitute for backend authorization of secondary reads.
  *
  * @param object $body Decoded search body.
- * @return \Generator References, or null when the target can't be established from the JSON.
+ * @return \Generator Index references or an error for unsupported syntax.
  */
 function query_body_index_references( object $body ): \Generator {
+	// Reject unsupported search sections instead of silently forwarding them to Elasticsearch.
+	$sections = [
+		'_source',
+		'aggs',
+		'aggregations',
+		'collapse',
+		'docvalue_fields',
+		'explain',
+		'fields',
+		'from',
+		'highlight',
+		'indices_boost',
+		'knn',
+		'min_score',
+		'post_filter',
+		'profile',
+		'query',
+		'rescore',
+		'runtime_mappings',
+		'script_fields',
+		'search_after',
+		'seq_no_primary_term',
+		'size',
+		'slice',
+		'sort',
+		'stats',
+		'stored_fields',
+		'suggest',
+		'terminate_after',
+		'timeout',
+		'track_scores',
+		'track_total_hits',
+		'version',
+	];
+	foreach ( array_keys( get_object_vars( $body ) ) as $name ) {
+		if ( ! in_array( $name, $sections, true ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+	}
+
 	foreach ( [ 'query', 'post_filter' ] as $name ) {
-		if ( isset( $body->$name ) ) {
+		if ( property_exists( $body, $name ) ) {
 			yield from query_node_index_references( $body->$name );
 		}
 	}
 
 	foreach ( [ 'aggs', 'aggregations' ] as $name ) {
-		if ( isset( $body->$name ) ) {
+		if ( property_exists( $body, $name ) ) {
 			yield from aggregation_index_references( $body->$name );
 		}
 	}
 
-	if ( isset( $body->runtime_mappings ) && is_object( $body->runtime_mappings ) ) {
-		yield from direct_query_body_index_references( 'runtime_mappings', $body->runtime_mappings );
+	if ( property_exists( $body, 'runtime_mappings' ) ) {
+		if ( ! is_object( $body->runtime_mappings ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+		yield from runtime_mapping_index_references( $body->runtime_mappings );
 	}
 
-	if ( isset( $body->knn ) ) {
+	if ( property_exists( $body, 'knn' ) ) {
 		yield from knn_index_references( $body->knn );
 	}
 
-	if ( isset( $body->highlight ) ) {
+	if ( property_exists( $body, 'highlight' ) ) {
 		yield from highlight_index_references( $body->highlight );
 	}
 
-	// Retriever trees can introduce new query-bearing positions. Reject rather than skip them.
-	if ( isset( $body->retriever ) ) {
-		yield null;
+	if ( property_exists( $body, 'collapse' ) ) {
+		if ( ! is_object( $body->collapse ) || ! is_string( $body->collapse->field ?? null ) ||
+			array_diff( array_keys( get_object_vars( $body->collapse ) ), [ 'field', 'inner_hits', 'max_concurrent_group_searches' ] ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+		if ( property_exists( $body->collapse, 'inner_hits' ) ) {
+			yield from search_hit_index_references( $body->collapse->inner_hits, true );
+		}
 	}
 
-	yield from rescore_index_references( $body->rescore ?? null );
+	if ( property_exists( $body, 'sort' ) ) {
+		yield from sort_index_references( $body->sort );
+	}
+	if ( property_exists( $body, 'rescore' ) ) {
+		yield from rescore_index_references( $body->rescore );
+	}
+	if ( property_exists( $body, 'suggest' ) ) {
+		yield from suggestion_index_references( $body->suggest );
+	}
+}
+
+/**
+ * Reject phrase collate queries because their templates cannot be inspected here.
+ *
+ * @param mixed $suggestions Suggest definitions.
+ * @return \Generator Unsupported syntax errors.
+ */
+function suggestion_index_references( $suggestions ): \Generator {
+	if ( ! is_object( $suggestions ) ) {
+		yield unsupported_search_body_error();
+		return;
+	}
+
+	foreach ( $suggestions as $name => $suggestion ) {
+		if ( 'text' === $name && is_string( $suggestion ) ) {
+			continue;
+		}
+		if ( ! is_object( $suggestion ) ||
+			array_diff( array_keys( get_object_vars( $suggestion ) ), [ 'text', 'prefix', 'regex', 'term', 'phrase', 'completion' ] ) ||
+			( property_exists( $suggestion, 'phrase' ) && ( ! is_object( $suggestion->phrase ) || property_exists( $suggestion->phrase, 'collate' ) ) ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+	}
+}
+
+/**
+ * Inspect nested filters on sort definitions, including chained nested sorts.
+ *
+ * @param mixed $sort Sort definition or list of definitions.
+ * @return \Generator Index references.
+ */
+function sort_index_references( $sort ): \Generator {
+	foreach ( is_array( $sort ) ? $sort : [ $sort ] as $definition ) {
+		if ( is_string( $definition ) ) {
+			continue;
+		}
+		if ( ! is_object( $definition ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+
+		foreach ( $definition as $field ) {
+			if ( is_string( $field ) ) {
+				continue;
+			}
+			if ( ! is_object( $field ) ) {
+				yield unsupported_search_body_error();
+				return;
+			}
+			if ( property_exists( $field, 'nested_filter' ) ) {
+				yield from query_node_index_references( $field->nested_filter );
+			}
+
+			$nested = $field->nested ?? null;
+			while ( null !== $nested ) {
+				if ( ! is_object( $nested ) || array_diff( array_keys( get_object_vars( $nested ) ), [ 'path', 'filter', 'max_children', 'nested' ] ) ) {
+					yield unsupported_search_body_error();
+					return;
+				}
+
+				if ( isset( $nested->filter ) ) {
+					yield from query_node_index_references( $nested->filter );
+				}
+
+				$nested = $nested->nested ?? null;
+			}
+		}
+	}
+}
+
+/**
+ * Inspect options common to inner hits and the top_hits aggregation.
+ *
+ * @param mixed $hits Hit options, or a list of inner hit definitions.
+ * @param bool  $allow_collapse Whether these hits can use second-level field collapse.
+ * @return \Generator Index references.
+ */
+function search_hit_index_references( $hits, bool $allow_collapse = false ): \Generator {
+	foreach ( is_array( $hits ) ? $hits : [ $hits ] as $hit ) {
+		if ( ! is_object( $hit ) || array_diff( array_keys( get_object_vars( $hit ) ), [
+			'_source',
+			'docvalue_fields',
+			'explain',
+			'fields',
+			'from',
+			'highlight',
+			'ignore_unmapped',
+			'name',
+			'script_fields',
+			'seq_no_primary_term',
+			'size',
+			'sort',
+			'stored_fields',
+			'track_scores',
+			'version',
+		], $allow_collapse ? [ 'collapse' ] : [] ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+
+		if ( property_exists( $hit, 'collapse' ) && ( ! is_object( $hit->collapse ) || ! is_string( $hit->collapse->field ?? null ) || count( get_object_vars( $hit->collapse ) ) !== 1 ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+
+		if ( property_exists( $hit, 'highlight' ) ) {
+			yield from highlight_index_references( $hit->highlight );
+		}
+		if ( property_exists( $hit, 'sort' ) ) {
+			yield from sort_index_references( $hit->sort );
+		}
+	}
 }
 
 /**
@@ -276,9 +461,13 @@ function query_body_index_references( object $body ): \Generator {
  */
 function rescore_index_references( $rescores ): \Generator {
 	foreach ( is_array( $rescores ) ? $rescores : [ $rescores ] as $rescore ) {
-		if ( is_object( $rescore ) && isset( $rescore->query->rescore_query ) ) {
-			yield from query_node_index_references( $rescore->query->rescore_query );
+		if ( ! is_object( $rescore ) || ! is_object( $rescore->query ?? null ) ||
+			array_diff( array_keys( get_object_vars( $rescore ) ), [ 'query', 'window_size' ] ) ||
+			array_diff( array_keys( get_object_vars( $rescore->query ) ), [ 'rescore_query', 'query_weight', 'rescore_query_weight', 'score_mode' ] ) ) {
+			yield unsupported_search_body_error();
+			return;
 		}
+		yield from query_node_index_references( $rescore->query->rescore_query ?? null );
 	}
 }
 
@@ -286,65 +475,146 @@ function rescore_index_references( $rescores ): \Generator {
  * Inspect an actual query clause or an array of query clauses.
  *
  * @param mixed $node Query clause or array of clauses.
+ * @param bool  $allow_list Whether this position accepts a list of clauses.
  * @return \Generator Index references.
  */
-function query_node_index_references( $node ): \Generator {
-	if ( is_array( $node ) ) {
+function query_node_index_references( $node, bool $allow_list = false ): \Generator {
+	if ( $allow_list && is_array( $node ) ) {
 		foreach ( $node as $clause ) {
 			yield from query_node_index_references( $clause );
 		}
 		return;
 	}
 
-	if ( ! is_object( $node ) ) {
+	if ( ! is_object( $node ) || 1 !== count( get_object_vars( $node ) ) ) {
+		yield unsupported_search_body_error();
 		return;
 	}
 
 	foreach ( $node as $name => $value ) {
 		if ( ! is_object( $value ) ) {
-			continue;
+			yield unsupported_search_body_error();
+			return;
 		}
 
-		yield from direct_query_body_index_references( $name, $value );
-		if ( is_compound_query_clause( $name ) ) {
-			yield from compound_query_index_references( $value );
+		$options = compound_query_options( $name );
+		if ( null !== $options ) {
+			yield from compound_query_index_references( $name, $value, $options );
+		} elseif ( in_array( $name, [ 'terms', 'more_like_this', 'geo_shape', 'shape', 'percolate', 'wrapper' ], true ) ) {
+			yield from direct_query_body_index_references( $name, $value );
+		} elseif ( ! is_supported_leaf_query_clause( $name ) ) {
+			yield unsupported_search_body_error();
+			return;
 		}
 	}
 }
 
 /**
- * Whether a query clause can contain other query clauses.
+ * Whether a query clause is supported and contains no subqueries or secondary reads.
  *
  * @param string $name Clause name.
  * @return bool
  */
-function is_compound_query_clause( string $name ): bool {
-	return in_array( $name, [ 'bool', 'boosting', 'constant_score', 'dis_max', 'function_score', 'nested', 'has_child', 'has_parent', 'script_score', 'pinned', 'rule', 'knn', 'span_near', 'span_or', 'span_not', 'span_first', 'span_containing', 'span_within' ], true );
+function is_supported_leaf_query_clause( string $name ): bool {
+	return in_array( $name, [
+		'combined_fields',
+		'common',
+		'distance_feature',
+		'exists',
+		'fuzzy',
+		'geo_bounding_box',
+		'geo_distance',
+		'geo_polygon',
+		'geo_grid',
+		'ids',
+		'intervals',
+		'match',
+		'match_all',
+		'match_bool_prefix',
+		'match_none',
+		'match_phrase',
+		'match_phrase_prefix',
+		'multi_match',
+		'parent_id',
+		'prefix',
+		'query_string',
+		'range',
+		'rank_feature',
+		'regexp',
+		'script',
+		'simple_query_string',
+		'span_term',
+		'term',
+		'terms_set',
+		'wildcard',
+	], true );
+}
+
+/**
+ * List the accepted non-query options for each compound clause.
+ *
+ * @param string $name Clause name.
+ * @return array|null Options, or null if this is not a supported compound clause.
+ */
+function compound_query_options( string $name ): ?array {
+	return match ( $name ) {
+		'bool' => [ 'adjust_pure_negative', 'minimum_should_match', 'disable_coord' ],
+		'boosting' => [ 'negative_boost' ],
+		'constant_score' => [],
+		'dis_max' => [ 'tie_breaker' ],
+		'function_score' => [ 'boost_mode', 'score_mode', 'max_boost', 'min_score', 'weight', 'random_score', 'script_score', 'field_value_factor', 'gauss', 'linear', 'exp' ],
+		'nested' => [ 'path', 'score_mode', 'ignore_unmapped' ],
+		'has_child' => [ 'type', 'score_mode', 'min_children', 'max_children', 'ignore_unmapped' ],
+		'has_parent' => [ 'parent_type', 'score', 'ignore_unmapped' ],
+		'script_score' => [ 'script', 'min_score' ],
+		'pinned' => [ 'ids', 'docs' ],
+		'rule' => [ 'ruleset_id', 'ruleset_ids', 'match_criteria' ],
+		'knn' => [ 'field', 'query_vector', 'query_vector_builder', 'k', 'num_candidates', 'similarity', 'rescore_vector', 'visit_percentage' ],
+		'span_near' => [ 'slop', 'in_order', 'collect_payloads' ],
+		'span_not' => [ 'dist', 'pre', 'post' ],
+		'span_first' => [ 'end' ],
+		'span_field_masking', 'field_masking_span' => [ 'field' ],
+		'span_or', 'span_containing', 'span_within', 'span_multi' => [],
+		default => null,
+	};
 }
 
 /**
  * Descend only through query-bearing members, not arbitrary field names or metadata.
  *
+ * @param string $type Clause type.
  * @param object $clause Compound query clause.
+ * @param array  $options Accepted non-query options.
  * @return \Generator Index references.
  */
-function compound_query_index_references( object $clause ): \Generator {
-	foreach ( [ 'query', 'filter', 'must', 'must_not', 'should', 'positive', 'negative', 'queries', 'clauses', 'include', 'exclude', 'match', 'big', 'little', 'organic' ] as $name ) {
-		if ( isset( $clause->$name ) ) {
-			yield from query_node_index_references( $clause->$name );
-		}
-	}
-
-	if ( is_array( $clause->functions ?? null ) ) {
-		foreach ( $clause->functions as $function ) {
-			if ( is_object( $function ) && isset( $function->filter ) ) {
-				yield from query_node_index_references( $function->filter );
+function compound_query_index_references( string $type, object $clause, array $options ): \Generator {
+	$query_members = [ 'query', 'filter', 'must', 'must_not', 'mustNot', 'should', 'positive', 'negative', 'queries', 'clauses', 'include', 'exclude', 'match', 'big', 'little', 'organic' ];
+	$list_members  = match ( $type ) {
+		'bool' => [ 'must', 'must_not', 'mustNot', 'should', 'filter' ],
+		'knn' => [ 'filter' ],
+		'dis_max' => [ 'queries' ],
+		'span_near', 'span_or' => [ 'clauses' ],
+		default => [],
+	};
+	foreach ( $clause as $name => $value ) {
+		if ( in_array( $name, $query_members, true ) ) {
+			yield from query_node_index_references( $value, in_array( $name, $list_members, true ) );
+		} elseif ( 'inner_hits' === $name ) {
+			yield from search_hit_index_references( $value );
+		} elseif ( 'functions' === $name && is_array( $value ) ) {
+			foreach ( $value as $function ) {
+				if ( ! is_object( $function ) || array_diff( array_keys( get_object_vars( $function ) ), $options, [ 'filter' ] ) ) {
+					yield unsupported_search_body_error();
+					return;
+				}
+				if ( property_exists( $function, 'filter' ) ) {
+					yield from query_node_index_references( $function->filter );
+				}
 			}
+		} elseif ( ! in_array( $name, $options, true ) && ! in_array( $name, [ '_name', 'boost' ], true ) ) {
+			yield unsupported_search_body_error();
+			return;
 		}
-	}
-
-	if ( isset( $clause->inner_hits->highlight ) ) {
-		yield from highlight_index_references( $clause->inner_hits->highlight );
 	}
 }
 
@@ -356,25 +626,57 @@ function compound_query_index_references( object $clause ): \Generator {
  */
 function knn_index_references( $knn ): \Generator {
 	foreach ( is_array( $knn ) ? $knn : [ $knn ] as $search ) {
-		if ( is_object( $search ) && isset( $search->filter ) ) {
-			yield from query_node_index_references( $search->filter );
+		if ( ! is_object( $search ) ) {
+			yield unsupported_search_body_error();
+			return;
 		}
+		yield from compound_query_index_references( 'knn', $search, compound_query_options( 'knn' ) );
 	}
 }
 
 /**
- * Inspect per-field highlight queries, without treating field names as query clauses.
+ * Inspect global and per-field highlight queries, without interpreting field names.
  *
  * @param mixed $highlight Highlight definition.
  * @return \Generator Index references.
  */
 function highlight_index_references( $highlight ): \Generator {
-	if ( ! is_object( $highlight ) || ! is_object( $highlight->fields ?? null ) ) {
+	if ( ! is_object( $highlight ) ) {
+		yield unsupported_search_body_error();
 		return;
 	}
 
-	foreach ( $highlight->fields as $field ) {
-		if ( is_object( $field ) && isset( $field->highlight_query ) ) {
+	if ( property_exists( $highlight, 'highlight_query' ) ) {
+		yield from query_node_index_references( $highlight->highlight_query );
+	}
+
+	if ( ! property_exists( $highlight, 'fields' ) ) {
+		return;
+	}
+
+	$fields = $highlight->fields;
+	foreach ( is_array( $fields ) ? $fields : [ $fields ] as $field_map ) {
+		if ( ! is_object( $field_map ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+		yield from highlight_field_index_references( $field_map );
+	}
+}
+
+/**
+ * Inspect options in one highlight field map.
+ *
+ * @param object $fields Highlight fields keyed by field name.
+ * @return \Generator Index references.
+ */
+function highlight_field_index_references( object $fields ): \Generator {
+	foreach ( $fields as $field ) {
+		if ( ! is_object( $field ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
+		if ( property_exists( $field, 'highlight_query' ) ) {
 			yield from query_node_index_references( $field->highlight_query );
 		}
 	}
@@ -388,13 +690,16 @@ function highlight_index_references( $highlight ): \Generator {
  */
 function aggregation_index_references( $aggregations ): \Generator {
 	if ( ! is_object( $aggregations ) ) {
+		yield unsupported_search_body_error();
 		return;
 	}
 
 	foreach ( $aggregations as $aggregation ) {
-		if ( is_object( $aggregation ) ) {
-			yield from aggregation_definition_index_references( $aggregation );
+		if ( ! is_object( $aggregation ) ) {
+			yield unsupported_search_body_error();
+			return;
 		}
+		yield from aggregation_definition_index_references( $aggregation );
 	}
 }
 
@@ -405,10 +710,88 @@ function aggregation_index_references( $aggregations ): \Generator {
  * @return \Generator Index references.
  */
 function aggregation_definition_index_references( object $aggregation ): \Generator {
+	$types           = array_diff( array_keys( get_object_vars( $aggregation ) ), [ 'aggs', 'aggregations', 'meta' ] );
+	$supported_types = [
+		'adjacency_matrix',
+		'auto_date_histogram',
+		'avg',
+		'avg_bucket',
+		'boxplot',
+		'bucket_script',
+		'bucket_selector',
+		'bucket_sort',
+		'cardinality',
+		'children',
+		'composite',
+		'cumulative_cardinality',
+		'cumulative_sum',
+		'date_histogram',
+		'date_range',
+		'derivative',
+		'diversified_sampler',
+		'extended_stats',
+		'extended_stats_bucket',
+		'filter',
+		'filters',
+		'geo_bounds',
+		'geo_centroid',
+		'geo_distance',
+		'geo_line',
+		'geohash_grid',
+		'geohex_grid',
+		'geotile_grid',
+		'global',
+		'histogram',
+		'ip_prefix',
+		'ip_range',
+		'matrix_stats',
+		'max',
+		'max_bucket',
+		'median_absolute_deviation',
+		'min',
+		'min_bucket',
+		'missing',
+		'moving_fn',
+		'moving_percentiles',
+		'multi_terms',
+		'nested',
+		'normalize',
+		'parent',
+		'percentile_ranks',
+		'percentiles',
+		'percentiles_bucket',
+		'range',
+		'rare_terms',
+		'rate',
+		'reverse_nested',
+		'random_sampler',
+		'sampler',
+		'scripted_metric',
+		'serial_diff',
+		'significant_terms',
+		'significant_text',
+		'stats',
+		'stats_bucket',
+		'string_stats',
+		'sum',
+		'sum_bucket',
+		'terms',
+		'top_hits',
+		'top_metrics',
+		't_test',
+		'value_count',
+		'variable_width_histogram',
+		'weighted_avg',
+	];
+	if ( 1 !== count( $types ) || array_diff( $types, $supported_types ) || ! is_object( $aggregation->{reset( $types )} ) ) {
+		yield unsupported_search_body_error();
+		return;
+	}
+
 	yield from aggregation_filter_index_references( $aggregation );
 
-	if ( isset( $aggregation->top_hits->highlight ) ) {
-		yield from highlight_index_references( $aggregation->top_hits->highlight );
+	if ( isset( $aggregation->top_hits ) ) {
+		yield from search_hit_index_references( $aggregation->top_hits );
 	}
 
 	foreach ( [ 'aggs', 'aggregations' ] as $name ) {
@@ -430,7 +813,7 @@ function aggregation_filter_index_references( object $aggregation ): \Generator 
 	}
 
 	if ( is_object( $aggregation->adjacency_matrix->filters ?? null ) ) {
-		yield from query_node_index_references( (array) $aggregation->adjacency_matrix->filters );
+		yield from query_node_index_references( (array) $aggregation->adjacency_matrix->filters, true );
 	}
 
 	foreach ( [ 'significant_terms', 'significant_text' ] as $type ) {
@@ -441,7 +824,7 @@ function aggregation_filter_index_references( object $aggregation ): \Generator 
 
 	if ( isset( $aggregation->filters->filters ) ) {
 		$filters = $aggregation->filters->filters;
-		yield from query_node_index_references( is_object( $filters ) ? (array) $filters : $filters );
+		yield from query_node_index_references( is_object( $filters ) ? (array) $filters : $filters, true );
 	}
 }
 
@@ -450,7 +833,7 @@ function aggregation_filter_index_references( object $aggregation ): \Generator 
  *
  * @param string|int $name Search-body member name.
  * @param object     $value Decoded JSON object.
- * @return \Generator References, or null when the target can't be established from the JSON.
+ * @return \Generator Index references or an error for unsupported syntax.
  */
 function direct_query_body_index_references( $name, object $value ): \Generator {
 	switch ( $name ) {
@@ -473,15 +856,9 @@ function direct_query_body_index_references( $name, object $value ): \Generator 
 			}
 			break;
 
-		case 'runtime_mappings':
-			yield from runtime_mapping_index_references( $value );
-			break;
-
 		case 'wrapper':
 			// The nested query is encoded and not visible to the JSON walk.
-			if ( is_string( $value->query ?? null ) ) {
-				yield null;
-			}
+			yield unsupported_search_body_error();
 			break;
 
 		default:
@@ -544,6 +921,10 @@ function indexed_shape_index_references( object $query ): \Generator {
  */
 function runtime_mapping_index_references( object $mappings ): \Generator {
 	foreach ( $mappings as $field ) {
+		if ( ! is_object( $field ) ) {
+			yield unsupported_search_body_error();
+			return;
+		}
 		if ( 'lookup' === ( $field->type ?? null ) ) {
 			yield $field->target_index ?? null;
 		}
