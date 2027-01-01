@@ -424,6 +424,349 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 		}
 	}
 
+	public function test__remove__revokes_super_admin_from_every_stored_row(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+
+		$user_id = User::add( [
+			'user_email' => 'duplicate-grant@automattic.com',
+			'user_login' => 'vip_duplicate_grant',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $user_id );
+		$user       = get_userdata( $user_id );
+		$network_id = get_current_network_id();
+		update_network_option( $network_id, 'site_admins', [ 'admin', $user->user_login ] );
+
+		try {
+			// The option API will not create a second row for an existing option.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Insert a duplicate option directly.
+			$this->assertSame( 1, $wpdb->insert( $wpdb->sitemeta, [
+				'site_id'    => $network_id,
+				'meta_key'   => 'site_admins',
+				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Match the stored option format.
+				'meta_value' => maybe_serialize( [ 'other-admin', $user->user_login ] ),
+			] ) );
+
+			$this->assertTrue( User::remove( $user->ID, 'id' ) );
+			$this->assertFalse( get_userdata( $user->ID ) );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Inspect every stored row without consulting the option cache.
+			$stored_lists = $wpdb->get_col( $wpdb->prepare(
+				"SELECT meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = 'site_admins' ORDER BY meta_id",
+				$network_id
+			) );
+			$this->assertSame( [ [ 'admin' ], [ 'other-admin' ] ], array_map( 'maybe_unserialize', $stored_lists ) );
+		} finally {
+			wp_cache_delete( "$network_id:site_admins", 'site-options' );
+		}
+	}
+
+	public function test__remove__does_not_authorize_from_stale_positive_cache(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$user_id = User::add( [
+			'user_email' => 'cached-grant@automattic.com',
+			'user_login' => 'vip_cached_grant',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $user_id );
+		$user       = get_userdata( $user_id );
+		$network_id = get_current_network_id();
+		$cache_key  = "$network_id:site_admins";
+		update_network_option( $network_id, 'site_admins', [ $user->user_login ] );
+
+		try {
+			$this->assertSame( [ $user->user_login ], wp_cache_get( $cache_key, 'site-options' ) );
+			$this->assertTrue( User::remove( $user->ID, 'id' ) );
+			$this->assertSame( [ $user->user_login ], wp_cache_get( $cache_key, 'site-options' ) );
+			$this->assertSame( [], get_super_admins() );
+		} finally {
+			wp_cache_delete( $cache_key, 'site-options' );
+		}
+	}
+
+	public function test__remove__keeps_missing_admin_option_insertable(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$user_id = User::add( [
+			'user_email' => 'missing-grant@automattic.com',
+			'user_login' => 'vip_missing_grant',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $user_id );
+		$network_id = get_current_network_id();
+		$cache_key  = "$network_id:site_admins";
+		delete_network_option( $network_id, 'site_admins' );
+		wp_cache_set( "$network_id:notoptions", [ 'unrelated_missing_option' => true ], 'site-options' );
+
+		try {
+			$this->assertTrue( User::remove( $user_id, 'id' ) );
+			$this->assertFalse( wp_cache_get( $cache_key, 'site-options' ) );
+			$this->assertSame( [ 'admin' ], get_super_admins() );
+			$this->assertFalse( wp_cache_get( $cache_key, 'site-options' ) );
+			$this->assertSame( [ 'unrelated_missing_option' => true ], wp_cache_get( "$network_id:notoptions", 'site-options' ) );
+			wp_cache_set( $cache_key, [ 'vip_missing_grant' ], 'site-options' );
+			$this->assertFalse( get_network_option( $network_id, 'site_admins' ) );
+			$this->assertSame( [ 'unrelated_missing_option' => true ], wp_cache_get( "$network_id:notoptions", 'site-options' ) );
+			wp_cache_delete( $cache_key, 'site-options' );
+			$this->assertTrue( update_network_option( $network_id, 'site_admins', [ 'admin', 'new-admin' ] ) );
+			wp_cache_set( "$network_id:notoptions", [ 'site_admins' => true ], 'site-options' );
+			$this->assertSame( [ 'admin', 'new-admin' ], get_network_option( $network_id, 'site_admins' ) );
+		} finally {
+			wp_cache_delete( $cache_key, 'site-options' );
+			wp_cache_delete( "$network_id:notoptions", 'site-options' );
+		}
+	}
+
+	/** @dataProvider data_primary_admin_read_recovery */
+	public function test_failed_primary_admin_read_vetoes_an_update_even_after_recovery( bool $has_stored_admins ): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$network_id = $this->factory()->network->create();
+		delete_network_option( $network_id, 'site_admins' );
+		if ( $has_stored_admins ) {
+			$this->assertTrue( update_network_option( $network_id, 'site_admins', [ 'existing-admin' ] ) );
+		}
+
+		// Simulate an invalid primary result for the read that supplies the update's starting list.
+		$invalid_read = static function ( $query ) use ( $network_id ) {
+			if ( str_starts_with( $query, 'SELECT meta_id, meta_value FROM ' ) && str_contains( $query, "site_id = $network_id AND meta_key = 'site_admins'" ) ) {
+				return 'SELECT NULL AS meta_id, NULL AS meta_value';
+			}
+
+			return $query;
+		};
+		add_filter( 'query', $invalid_read );
+		try {
+			$admins = get_network_option( $network_id, 'site_admins', [ 'admin' ] );
+			$this->assertSame( [], $admins );
+		} finally {
+			remove_filter( 'query', $invalid_read );
+		}
+
+		$admins[] = 'new-admin';
+		$this->assertFalse( update_network_option( $network_id, 'site_admins', $admins ) );
+		$expected = $has_stored_admins ? [ 'existing-admin' ] : false;
+		$this->assertSame( $expected, get_network_option( $network_id, 'site_admins' ) );
+	}
+
+	public function data_primary_admin_read_recovery(): iterable {
+		yield 'stored option remains unchanged' => [ true ];
+		yield 'missing option is not inserted' => [ false ];
+	}
+
+	public function test_primary_site_admin_read_preserves_the_stored_option_filter(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'stored-admin' ] );
+		$filter = static function ( array $admins ): array {
+			return array_merge( $admins, [ 'filtered-admin' ] );
+		};
+		add_filter( 'site_option_site_admins', $filter, -1 );
+		try {
+			$this->assertSame( [ 'stored-admin', 'filtered-admin' ], get_super_admins() );
+		} finally {
+			remove_filter( 'site_option_site_admins', $filter, -1 );
+		}
+	}
+
+	public function test_primary_site_admin_read_preserves_the_missing_option_filter(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		delete_site_option( 'site_admins' );
+		$filter = static function ( array $admins ): array {
+			return array_merge( $admins, [ 'filtered-default-admin' ] );
+		};
+		add_filter( 'default_site_option_site_admins', $filter );
+		try {
+			$this->assertSame( [ 'admin', 'filtered-default-admin' ], get_super_admins() );
+		} finally {
+			remove_filter( 'default_site_option_site_admins', $filter );
+		}
+	}
+
+	public function test_primary_site_admin_read_preserves_an_earlier_override(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'stored-admin' ] );
+		$override = static function () {
+			return [ 'filtered-admin' ];
+		};
+		add_filter( 'pre_site_option_site_admins', $override, 5 );
+		try {
+			$this->assertSame( [ 'filtered-admin' ], get_super_admins() );
+		} finally {
+			remove_filter( 'pre_site_option_site_admins', $override, 5 );
+		}
+	}
+
+	/**
+	 * @dataProvider data_primary_site_admin_read_routing
+	 */
+	public function test_primary_site_admin_read_restores_database_routing( $routing ): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+		$network_id  = get_current_network_id();
+		$original_db = $wpdb;
+		// Model only the routing boundary; the ordinary test database has no replica.
+		$routed_db = new class( $original_db, $routing ) {
+			public $srtm;
+			public $sitemeta;
+			public $last_error = '';
+
+			public function __construct( private \wpdb $db, $routing ) {
+				$this->sitemeta = $db->sitemeta;
+				$this->srtm     = $routing;
+			}
+
+			public function send_reads_to_masters(): void {
+				$this->srtm = true;
+			}
+
+			public function prepare( ...$args ): string {
+				return $this->db->prepare( ...$args );
+			}
+
+			public function get_results( $query ): array {
+				$admins = true === $this->srtm ? [ 'primary-admin' ] : [ 'replica-admin' ];
+				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- This is a synthetic database result, not a query.
+				return [ (object) [ 'meta_value' => maybe_serialize( $admins ) ] ];
+			}
+		};
+
+		$wpdb = $routed_db; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Replace the database routing boundary for this test.
+		try {
+			$this->assertSame( [ 'primary-admin' ], get_network_option( $network_id, 'site_admins' ) );
+			$this->assertSame( $routing, $routed_db->srtm );
+		} finally {
+			$wpdb = $original_db; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the database after the test.
+		}
+	}
+
+	public function data_primary_site_admin_read_routing(): iterable {
+		return [
+			'all reads already use primary'    => [ true ],
+			'only selected tables use primary' => [ [ 'wp_users' => true ] ],
+		];
+	}
+
+	public function test_lockout_still_overrides_the_primary_site_admin_read(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'stored-admin' ] );
+		$this->assertSame( [ 'stored-admin' ], get_super_admins() );
+
+		$previous_user = get_current_user_id();
+		wp_set_current_user( $this->factory()->user->create( [ 'user_email' => 'locked@example.org' ] ) );
+		Constant_Mocker::define( 'VIP_LOCKOUT_STATE', \Automattic\VIP\Security\Lockout::ACCOUNT_STATUS_LOCK );
+		$lockout = new \Automattic\VIP\Security\Lockout();
+		try {
+			$this->assertSame( [], get_super_admins() );
+		} finally {
+			remove_action( 'admin_notices', [ $lockout, 'add_admin_notice' ], 1 );
+			remove_action( 'user_admin_notices', [ $lockout, 'add_admin_notice' ], 1 );
+			remove_filter( 'user_has_cap', [ $lockout, 'filter_user_has_cap' ], PHP_INT_MAX );
+			remove_filter( 'pre_site_option_site_admins', [ $lockout, 'filter_site_admin_option' ], PHP_INT_MAX );
+			remove_filter( 'pre_update_site_option_site_admins', [ $lockout, 'filter_prevent_site_admin_option_updates' ], PHP_INT_MAX );
+			wp_set_current_user( $previous_user );
+		}
+	}
+
+	public function test__remove__rejects_reentrant_revocation_from_the_revoke_hook(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$first_id  = User::add( [
+			'user_email' => 'first-revocation@automattic.com',
+			'user_login' => 'vip_first_revocation',
+			'user_pass'  => 'password',
+		] );
+		$second_id = User::add( [
+			'user_email' => 'second-revocation@automattic.com',
+			'user_login' => 'vip_second_revocation',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $first_id );
+		$this->assertIsInt( $second_id );
+
+		$network_id = get_current_network_id();
+		$cache_key  = "$network_id:site_admins";
+		update_network_option( $network_id, 'site_admins', [ 'vip_first_revocation', 'vip_second_revocation' ] );
+
+		$overlap       = null;
+		$revoke_second = static function ( $user_id ) use ( $first_id, $second_id, &$overlap ) {
+			if ( $user_id === $first_id ) {
+				$overlap = User::remove( $second_id, 'id' );
+			}
+		};
+		add_action( 'revoke_super_admin', $revoke_second );
+
+		try {
+			$this->assertTrue( User::remove( $first_id, 'id' ) );
+			$this->assertWPError( $overlap );
+			$this->assertSame( 'support-super-admin-revoke-failed', $overlap->get_error_code() );
+			$this->assertInstanceOf( \WP_User::class, get_userdata( $second_id ) );
+			$this->assertSame( [ 'vip_second_revocation' ], array_values( get_super_admins() ) );
+
+			$this->assertTrue( User::remove( $second_id, 'id' ) );
+			$this->assertSame( [], get_super_admins() );
+		} finally {
+			remove_action( 'revoke_super_admin', $revoke_second );
+			wp_cache_delete( $cache_key, 'site-options' );
+		}
+	}
+
+	public function test__remove__does_not_write_after_losing_the_revocation_lock(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+		$user_id = User::add( [
+			'user_email' => 'lost-lock@automattic.com',
+			'user_login' => 'vip_lost_lock',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $user_id );
+		update_site_option( 'site_admins', [ 'vip_lost_lock', 'other-admin' ] );
+
+		$release_lock = static function () use ( $wpdb ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Simulate loss of the writer session's advisory lock before the write.
+			$wpdb->get_var( 'SELECT RELEASE_ALL_LOCKS()' );
+		};
+		add_action( 'revoke_super_admin', $release_lock );
+		try {
+			$result = User::remove( $user_id, 'id' );
+			$this->assertWPError( $result );
+			$this->assertSame( 'support-super-admin-revoke-failed', $result->get_error_code() );
+			$this->assertInstanceOf( \WP_User::class, get_userdata( $user_id ) );
+			$this->assertSame( [ 'vip_lost_lock', 'other-admin' ], get_super_admins() );
+		} finally {
+			remove_action( 'revoke_super_admin', $release_lock );
+		}
+	}
+
 	public function test__remove__preserves_user_when_super_admin_revocation_fails(): void {
 		if ( ! is_multisite() ) {
 			$this->markTestSkipped( 'Only valid for multisite' );

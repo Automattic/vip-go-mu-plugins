@@ -133,6 +133,9 @@ class User {
 	/** @var array<int, true> Rejected role assignments awaiting a possible user_register action. */
 	private array $pending_support_registrations = [];
 
+	/** Networks whose administrator lists could not be read in this request. */
+	private array $failed_super_admin_reads = [];
+
 	/**
 	 * Initiate an instance of this class if one doesn't
 	 * exist already. Return the User instance.
@@ -156,6 +159,12 @@ class User {
 	 * and sets some properties.
 	 */
 	public function __construct() {
+		if ( is_multisite() ) {
+			add_filter( 'pre_site_option_site_admins', [ $this, 'filter_primary_super_admins' ], 10, 4 );
+			add_filter( 'site_option_site_admins', [ $this, 'filter_super_admins_without_default' ], PHP_INT_MIN, 3 );
+			add_filter( 'pre_update_site_option_site_admins', [ $this, 'guard_super_admin_update' ], PHP_INT_MAX, 4 );
+		}
+
 		add_action( 'admin_notices', array( $this, 'action_admin_notices' ) );
 		add_action( 'set_user_role', array( $this, 'action_set_user_role' ), 10, 3 );
 		add_action( 'user_register', array( $this, 'action_user_register' ) );
@@ -1100,7 +1109,7 @@ class User {
 	}
 
 	/**
-	 * Read the authoritative list and apply the revocation to that snapshot.
+	 * Remove the login from all stored network admin lists.
 	 *
 	 * @param WP_User $user VIP Support user.
 	 * @param int     $network_id Current network ID.
@@ -1109,111 +1118,244 @@ class User {
 	private static function revoke_stored_super_admin( WP_User $user, int $network_id ) {
 		global $wpdb;
 
-		if ( method_exists( $wpdb, 'send_reads_to_masters' ) ) {
-			$wpdb->send_reads_to_masters();
-		}
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Filtered and cached reads cannot verify the stored privilege list during lockout.
-		$rows = $wpdb->get_results( $wpdb->prepare(
-			"SELECT meta_id, meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = 'site_admins' LIMIT 2",
-			$network_id
+		$lock_name = hash( 'sha256', DB_NAME . ':' . $wpdb->sitemeta . ':' . $network_id . ':site_admins' );
+		// The zero-row aggregate routes through the sitemeta writer even when the option is absent.
+		// Reject re-entry: MySQL otherwise allows the session to acquire the same lock again.
+		$locked = self::read_revocation_lock( $wpdb->prepare(
+			"SELECT IF(IS_USED_LOCK(%s) = CONNECTION_ID(), 0, GET_LOCK(%s, 0)), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+			$lock_name,
+			$lock_name
 		) );
-
-		if ( $wpdb->last_error || count( $rows ) > 1 ) {
-			return self::revocation_error( 'Could not read a unique stored network administrator list.' );
+		if ( '1' !== (string) $locked ) {
+			return self::revocation_error( 'Could not acquire the network administrator revocation lock.' );
 		}
 
-		$row = $rows[0] ?? null;
-		// WordPress defaults to the login 'admin' if the option does not exist.
-		$admins = $row ? maybe_unserialize( $row->meta_value ) : [ 'admin' ];
-
-		if ( ! is_array( $admins ) ) {
-			return self::revocation_error( 'The stored network administrator list is invalid.' );
+		try {
+			$result = self::revoke_locked_super_admin( $user, $network_id, $lock_name );
+		} finally {
+			self::read_revocation_lock( $wpdb->prepare(
+				"SELECT RELEASE_LOCK(%s), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+				$lock_name
+			) );
 		}
 
-		return self::apply_super_admin_revocation( $user, $network_id, $row, $admins );
-	}
-
-	/**
-	 * Remove the target login and confirm it is not cached.
-	 *
-	 * @param WP_User      $user VIP Support user.
-	 * @param int          $network_id Current network ID.
-	 * @param object|null  $row Stored option row, if present.
-	 * @param array        $admins Super-admin logins from the snapshot.
-	 * @return true|WP_Error Whether revocation was confirmed.
-	 */
-	private static function apply_super_admin_revocation( WP_User $user, int $network_id, ?object $row, array $admins ) {
-		$remaining = array_filter( $admins, static function ( $login ) use ( $user ) {
-			return $login !== $user->user_login;
-		} );
-		$changed   = $remaining !== $admins;
-
-		if ( $changed ) {
-			$result = self::write_super_admin_revocation( $user, $row, $remaining );
-			if ( is_wp_error( $result ) ) {
-				return $result;
-			}
-		}
-
-		$cache_cleared = self::clear_revoked_super_admin_cache( $network_id, $user->user_login );
-
-		// Notify listeners of the stored change once. A retry only confirms cache invalidation.
-		if ( $changed ) {
+		if ( true === $result ) {
 			do_action( 'revoked_super_admin', $user->ID );
 		}
 
-		return $cache_cleared ? true : self::revocation_error( 'Could not clear the cached network administrator grant.' );
+		return is_wp_error( $result ) ? $result : true;
+	}
+
+	/**
+	 * Revoke and verify the stored privilege while holding the network lock.
+	 *
+	 * @return bool|WP_Error Whether this attempt changed the lists, or a revocation error.
+	 */
+	private static function revoke_locked_super_admin( WP_User $user, int $network_id, string $lock_name ) {
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		// WordPress defaults to the login 'admin' when the option does not exist.
+		if ( ! $rows && 'admin' === $user->user_login ) {
+			return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
+		}
+
+		$changed = false;
+		foreach ( $rows as $row ) {
+			$remaining = array_filter( $row->admins, static function ( $login ) use ( $user ) {
+				return $login !== $user->user_login;
+			} );
+			if ( $remaining === $row->admins ) {
+				continue;
+			}
+
+			if ( ! $changed ) {
+				if ( get_site_option( 'admin_email' ) === $user->user_email ) {
+					return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
+				}
+				do_action( 'revoke_super_admin', $user->ID );
+			}
+
+			$result = self::write_super_admin_revocation( $row, $remaining, $lock_name );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+			$changed = true;
+		}
+
+		$confirmed_rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $confirmed_rows ) ) {
+			return $confirmed_rows;
+		}
+
+		foreach ( $confirmed_rows as $row ) {
+			if ( in_array( $user->user_login, $row->admins, true ) ) {
+				return self::revocation_error( 'A stored network administrator list still contains the login.' );
+			}
+		}
+		if ( ! $confirmed_rows && 'admin' === $user->user_login ) {
+			return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
+		}
+
+		if ( ! self::owns_super_admin_revocation_lock( $lock_name ) ) {
+			return self::revocation_error( 'Lost the network administrator revocation lock before confirming the stored lists.' );
+		}
+
+		// A retry cannot distinguish an earlier unconfirmed write from a grant already absent.
+		return $changed;
+	}
+
+	private static function owns_super_admin_revocation_lock( string $lock_name ): bool {
+		global $wpdb;
+
+		$owned = self::read_revocation_lock( $wpdb->prepare(
+			"SELECT IS_USED_LOCK(%s) = CONNECTION_ID(), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+			$lock_name
+		) );
+		return '1' === (string) $owned;
+	}
+
+	private static function read_revocation_lock( string $query ) {
+		global $wpdb;
+
+		return self::with_primary_reads( static function () use ( $wpdb, $query ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- Callers prepare the writer-session query.
+			return $wpdb->get_var( $query );
+		} );
+	}
+
+	/** Scope HyperDB writer routing to the query, not the surrounding request or hooks. */
+	private static function with_primary_reads( callable $read ) {
+		global $wpdb;
+
+		$can_scope_primary_reads = method_exists( $wpdb, 'send_reads_to_masters' ) && property_exists( $wpdb, 'srtm' );
+		if ( $can_scope_primary_reads ) {
+			$previous_routing = $wpdb->srtm;
+			$wpdb->send_reads_to_masters();
+		}
+
+		try {
+			return $read();
+		} finally {
+			if ( $can_scope_primary_reads ) {
+				$wpdb->srtm = $previous_routing;
+			}
+		}
+	}
+
+	/**
+	 * Use the primary for privilege checks, even if a replica or object cache is stale.
+	 * The later lockout filter can still replace the result.
+	 */
+	public function filter_primary_super_admins( $pre, $option, $network_id, $default ) {
+		if ( false !== $pre ) {
+			return $pre;
+		}
+
+		$rows = $this->read_super_admin_option_rows( (int) $network_id );
+		if ( is_wp_error( $rows ) ) {
+			return [];
+		}
+
+		if ( $rows ) {
+			return apply_filters( 'site_option_site_admins', $rows[0]->admins, $option, $network_id );
+		}
+
+		return apply_filters( 'default_site_option_site_admins', $default, $option, $network_id );
+	}
+
+	/**
+	 * WordPress treats a false pre-filter result as a request to continue lookup.
+	 * Core may populate its option cache on that path, but a stale positive value
+	 * must not become the returned administrator list.
+	 */
+	public function filter_super_admins_without_default( $value, $option, $network_id ) {
+		if ( doing_filter( 'pre_site_option_site_admins' ) ) {
+			return $value;
+		}
+
+		$rows = $this->read_super_admin_option_rows( (int) $network_id );
+		if ( is_wp_error( $rows ) ) {
+			return [];
+		}
+
+		return $rows[0]->admins ?? false;
+	}
+
+	/**
+	 * Keep the old value if an earlier read in this request could not establish the list.
+	 * WordPress treats an unchanged value as a no-op before attempting an update or add.
+	 */
+	public function guard_super_admin_update( $value, $old_value, $option, $network_id ) {
+		return isset( $this->failed_super_admin_reads[ $network_id ] ) ? $old_value : $value;
+	}
+
+	/** Record failures for the entire request: a retry may succeed after Core already computed a new list. */
+	private function read_super_admin_option_rows( int $network_id ) {
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			$this->failed_super_admin_reads[ $network_id ] = true;
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Read all matching rows directly from the primary, bypassing lockout filters and cache.
+	 *
+	 * @param int $network_id Current network ID.
+	 * @return array|WP_Error Stored rows and their decoded lists, or a read error.
+	 */
+	private static function read_stored_super_admin_rows( int $network_id ) {
+		global $wpdb;
+
+		$rows = self::with_primary_reads( static function () use ( $wpdb, $network_id ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Do not authorize from a cached or replicated list.
+			return $wpdb->get_results( $wpdb->prepare(
+				"SELECT meta_id, meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = 'site_admins' ORDER BY meta_id",
+				$network_id
+			) );
+		} );
+
+		if ( $wpdb->last_error || ! is_array( $rows ) ) {
+			return self::revocation_error( 'Could not read the stored network administrator lists.' );
+		}
+
+		foreach ( $rows as $row ) {
+			$row->admins = maybe_unserialize( $row->meta_value );
+			if ( ! is_array( $row->admins ) ) {
+				return self::revocation_error( 'The stored network administrator list is invalid.' );
+			}
+		}
+
+		return $rows;
 	}
 
 	/**
 	 * Persist the revocation only if the stored admin list has not changed.
 	 *
-	 * @param WP_User     $user VIP Support user.
-	 * @param object|null $row Stored option row, if present.
-	 * @param array       $remaining Logins to keep.
+	 * @param object $row Stored option row.
+	 * @param array  $remaining Logins to keep.
+	 * @param string $lock_name Writer-session lock required for the update.
 	 * @return true|WP_Error Whether the update affected the expected row.
 	 */
-	private static function write_super_admin_revocation( WP_User $user, ?object $row, array $remaining ) {
-		if ( ! $row || get_site_option( 'admin_email' ) === $user->user_email ) {
-			return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
-		}
-
+	private static function write_super_admin_revocation( object $row, array $remaining, string $lock_name ) {
 		global $wpdb;
-
-		do_action( 'revoke_super_admin', $user->ID );
 
 		// update_network_option() is blocked by lockout and cannot condition writes on the stored value.
 		// Compare the original serialized bytes atomically so we don't overwrite concurrent admin changes.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- A conditional write is required to preserve concurrent changes.
 		$updated = $wpdb->query( $wpdb->prepare(
-			"UPDATE $wpdb->sitemeta SET meta_value = %s WHERE meta_id = %d AND BINARY meta_value = %s",
+			"UPDATE $wpdb->sitemeta SET meta_value = %s WHERE meta_id = %d AND BINARY meta_value = %s AND IS_USED_LOCK(%s) = CONNECTION_ID()",
 			maybe_serialize( $remaining ),
 			$row->meta_id,
-			$row->meta_value
+			$row->meta_value,
+			$lock_name
 		) );
 
-		return 1 === $updated ? true : self::revocation_error( 'The stored list changed concurrently or the update failed.' );
-	}
-
-	/**
-	 * Invalidate the cache or confirm it already excludes the target login.
-	 *
-	 * @param int    $network_id Current network ID.
-	 * @param string $login Revoked super-admin login.
-	 * @return bool Whether the cached list is absent or excludes the login.
-	 */
-	private static function clear_revoked_super_admin_cache( int $network_id, string $login ): bool {
-		$cache_key = "$network_id:site_admins";
-		if ( wp_cache_delete( $cache_key, 'site-options' ) ) {
-			return true;
-		}
-
-		$found         = null;
-		$cached_admins = wp_cache_get( $cache_key, 'site-options', true, $found );
-
-		// A failed cache read can return false without reporting a cache miss.
-		return false === $found || ( is_array( $cached_admins ) && ! in_array( $login, $cached_admins, true ) );
+		return 1 === $updated ? true : self::revocation_error( 'The stored list changed concurrently, the lock was lost, or the update failed.' );
 	}
 
 	/**
