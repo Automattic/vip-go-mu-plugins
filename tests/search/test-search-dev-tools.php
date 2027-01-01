@@ -579,6 +579,29 @@ class Search_Dev_Tools_Test extends WP_UnitTestCase {
 				400,
 				'rest_unsupported_query',
 			],
+			'top metrics rejects an invalid nested sort filter' => [
+				'{"aggs":{"latest":{"top_metrics":{"metrics":{"field":"items.price"},"sort":{"items.date":{"order":"desc","nested":{"path":"items","filter":false}}}}}}}',
+				400,
+				'rest_unsupported_query',
+			],
+			't-test rejects an invalid sample a filter'    => [
+				'{"aggs":{"comparison":{"t_test":{"a":{"field":"price","filter":false},"b":{"field":"price","filter":{"match_all":{}}}}}}}',
+				400,
+				'rest_unsupported_query',
+			],
+			't-test rejects an invalid sample b filter'    => [
+				'{"aggs":{"comparison":{"t_test":{"a":{"field":"price","filter":{"match_all":{}}},"b":{"field":"price","filter":false}}}}}',
+				400,
+				'rest_unsupported_query',
+			],
+			'top metrics forwards a field sort'            => [
+				'{"aggs":{"latest":{"top_metrics":{"metrics":{"field":"price"},"sort":{"date":"desc"}}}}}',
+				200,
+			],
+			't-test forwards ordinary sample filters'      => [
+				'{"aggs":{"comparison":{"t_test":{"a":{"field":"price","filter":{"term":{"group":"a"}}},"b":{"field":"price","filter":{"term":{"group":"b"}}}}}}}',
+				200,
+			],
 			'non-object JSON'                              => [ '[]', 400 ],
 		];
 	}

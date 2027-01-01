@@ -794,6 +794,10 @@ function aggregation_definition_index_references( object $aggregation ): \Genera
 		yield from search_hit_index_references( $aggregation->top_hits );
 	}
 
+	if ( isset( $aggregation->top_metrics ) && property_exists( $aggregation->top_metrics, 'sort' ) ) {
+		yield from sort_index_references( $aggregation->top_metrics->sort );
+	}
+
 	foreach ( [ 'aggs', 'aggregations' ] as $name ) {
 		if ( isset( $aggregation->$name ) ) {
 			yield from aggregation_index_references( $aggregation->$name );
@@ -825,6 +829,24 @@ function aggregation_filter_index_references( object $aggregation ): \Generator 
 	if ( isset( $aggregation->filters->filters ) ) {
 		$filters = $aggregation->filters->filters;
 		yield from query_node_index_references( is_object( $filters ) ? (array) $filters : $filters, true );
+	}
+
+	if ( isset( $aggregation->t_test ) ) {
+		foreach ( [ 'a', 'b' ] as $name ) {
+			if ( ! property_exists( $aggregation->t_test, $name ) ) {
+				continue;
+			}
+
+			$sample = $aggregation->t_test->$name;
+			if ( ! is_object( $sample ) ) {
+				yield unsupported_search_body_error();
+				return;
+			}
+
+			if ( property_exists( $sample, 'filter' ) ) {
+				yield from query_node_index_references( $sample->filter );
+			}
+		}
 	}
 }
 
