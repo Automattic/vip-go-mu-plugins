@@ -1,6 +1,7 @@
 <?php
 
 use Automattic\Test\Constant_Mocker;
+use Automattic\VIP\Support_User\User;
 use PHPUnit\Framework\Test;
 use PHPUnit\Framework\TestListener;
 use PHPUnit\Framework\TestSuite;
@@ -12,6 +13,11 @@ class VIP_Test_Listener implements TestListener {
 	private static $hooks_saved = [];
 	private static $globals     = [ 'wp_actions', 'wp_filters', 'wp_current_filter' ];
 	private static $server      = [];
+
+	/** Request-scoped state that production discards with the request, while the suite shares one process. */
+	private const REQUEST_STATE = [
+		User::class => [ 'validated_super_admin_rows', 'failed_super_admin_reads', 'seen_super_admin_logins', 'requested_super_admin_grants' ],
+	];
 
 	public function startTestSuite( TestSuite $suite ): void {
 		$this->backup_hooks();
@@ -30,6 +36,17 @@ class VIP_Test_Listener implements TestListener {
 		// Request state and mocked constants never leak into the next test, whatever order the tests run in.
 		$_SERVER = self::$server;
 		Constant_Mocker::clear();
+		$this->reset_request_state();
+	}
+
+	private function reset_request_state(): void {
+		foreach ( self::REQUEST_STATE as $class => $properties ) {
+			$reflection = new \ReflectionClass( $class );
+
+			foreach ( $properties as $property ) {
+				$reflection->getProperty( $property )->setValue( null, [] );
+			}
+		}
 	}
 
 	private function backup_hooks(): void {

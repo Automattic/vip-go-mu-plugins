@@ -12,6 +12,9 @@ use WP_UnitTestCase;
  * @group vip_support_user
  */
 class VIPSupportUserTest extends WP_UnitTestCase {
+	/** @var int Reads of the stored administrator list issued for privilege checks during a test. */
+	private $primary_admin_reads = 0;
+
 	public function setUp(): void {
 		parent::setUp();
 		reset_phpmailer_instance();
@@ -20,6 +23,41 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 	public function tearDown(): void {
 		reset_phpmailer_instance();
 		parent::tearDown();
+	}
+
+	/**
+	 * Count primary reads made on the check path. A revocation reads the primary directly to
+	 * confirm its writes; those reads are covered by the freshness tests and are not counted.
+	 */
+	public function filter_count_primary_admin_reads( $query ) {
+		if ( ! doing_filter( 'pre_site_option_site_admins' ) ) {
+			return $query;
+		}
+
+		$network_id = get_current_network_id();
+		if ( str_starts_with( $query, 'SELECT meta_id, meta_value FROM ' ) && str_contains( $query, "site_id = $network_id AND meta_key = 'site_admins'" ) ) {
+			++$this->primary_admin_reads;
+		}
+
+		return $query;
+	}
+
+	/** Read every stored list directly, bypassing the option API and its filters. */
+	private function stored_super_admin_logins( int $network_id ): array {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Inspect every stored row without consulting the option cache.
+		$stored_lists = $wpdb->get_col( $wpdb->prepare(
+			"SELECT meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = 'site_admins' ORDER BY meta_id",
+			$network_id
+		) );
+
+		$logins = [];
+		foreach ( array_map( 'maybe_unserialize', $stored_lists ) as $stored_list ) {
+			$logins = array_merge( $logins, $stored_list );
+		}
+
+		return $logins;
 	}
 
 	/**
@@ -799,5 +837,227 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 				$GLOBALS['super_admins'] = $original_super_admins;
 			}
 		}
+	}
+
+	public function test_repeated_admin_checks_reuse_the_validated_list_until_a_revocation(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$support_id = User::add( [
+			'user_email' => 'snapshot-support@automattic.com',
+			'user_login' => 'vip_snapshot_support',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+
+		$user_ids = [ $support_id ];
+		for ( $i = 0; $i < 3; $i++ ) {
+			$user_ids[] = $this->factory()->user->create( [ 'role' => '' ] );
+		}
+
+		add_filter( 'query', [ $this, 'filter_count_primary_admin_reads' ] );
+		try {
+			foreach ( $user_ids as $user_id ) {
+				$this->assertSame( $support_id === $user_id, is_super_admin( $user_id ), 'Each user is checked against the stored list.' );
+				is_super_admin( $user_id );
+			}
+			$this->assertSame( 1, $this->primary_admin_reads, 'Repeated checks read the primary once per network.' );
+
+			$this->assertTrue( User::remove( $support_id, 'id' ) );
+
+			$this->assertNotContains( 'vip_snapshot_support', get_super_admins(), 'A check after the revocation does not get the list validated before it.' );
+			$this->assertNotContains( 'vip_snapshot_support', $this->stored_super_admin_logins( get_current_network_id() ) );
+			$this->assertSame( 2, $this->primary_admin_reads, 'The revocation discards the validated list, so the next check reads the primary once more.' );
+
+			get_super_admins();
+			$this->assertSame( 2, $this->primary_admin_reads, 'The revalidated list is reused until the list changes again.' );
+		} finally {
+			remove_filter( 'query', [ $this, 'filter_count_primary_admin_reads' ] );
+		}
+	}
+
+	public function test_administrator_list_changes_refresh_the_validated_list(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$new_admin = $this->factory()->user->create_and_get(
+			[
+				'role'       => '',
+				'user_email' => 'fresh-list@example.test',
+			]
+		);
+
+		delete_site_option( 'site_admins' );
+		$this->assertSame( [ 'admin' ], get_super_admins() );
+
+		$this->assertTrue( grant_super_admin( $new_admin->ID ) );
+		$this->assertSame( [ 'admin', $new_admin->user_login ], get_super_admins(), 'An inserted list replaces the validated one.' );
+
+		$this->assertTrue( revoke_super_admin( $new_admin->ID ) );
+		$this->assertSame( [ 'admin' ], get_super_admins(), 'An updated list replaces the validated one.' );
+
+		update_site_option( 'site_admins', [ 'admin', 'kept-admin' ] );
+		$this->assertSame( [ 'admin', 'kept-admin' ], get_super_admins() );
+
+		delete_site_option( 'site_admins' );
+		$this->assertSame( [ 'admin' ], get_super_admins(), 'A deleted list is not served from the validated one.' );
+	}
+
+	public function test__remove__stale_administrator_copy_cannot_restore_the_revoked_login(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$support_id = User::add( [
+			'user_email' => 'stale-copy@automattic.com',
+			'user_login' => 'vip_stale_support',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+
+		// An unrelated administrator update starts from the list it read before the removal.
+		$stale_copy = get_super_admins();
+		$this->assertContains( 'vip_stale_support', $stale_copy );
+
+		$this->assertTrue( User::remove( $support_id, 'id' ) );
+
+		$stale_copy[] = 'unrelated-admin';
+		$this->assertTrue( update_site_option( 'site_admins', $stale_copy ) );
+
+		$this->assertContains( 'unrelated-admin', get_super_admins(), 'The unrelated administrator change is retained.' );
+		$this->assertSame( [ 'admin', 'unrelated-admin' ], $this->stored_super_admin_logins( get_current_network_id() ), 'The removed login stays absent from storage.' );
+	}
+
+	public function test__remove__a_grant_after_revocation_still_stores_the_login(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$user_data = [
+			'user_email' => 'regranted@automattic.com',
+			'user_login' => 'vip_regranted_support',
+			'user_pass'  => 'password',
+		];
+		$first_id  = User::add( $user_data );
+		$this->assertIsInt( $first_id );
+		$this->assertTrue( User::remove( $first_id, 'id' ) );
+
+		// Adding the same login again grants through WordPress in the same request.
+		$second_id = User::add( $user_data );
+		$this->assertIsInt( $second_id );
+
+		$this->assertTrue( is_super_admin( $second_id ), 'A grant made after the removal is honored.' );
+		$this->assertSame( [ 'admin', 'vip_regranted_support' ], $this->stored_super_admin_logins( get_current_network_id() ) );
+	}
+
+	public function test_an_earlier_grant_does_not_authorize_restoring_a_login_revoked_later(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$admin = $this->factory()->user->create_and_get(
+			[
+				'role'       => '',
+				'user_email' => 'short-lived@example.test',
+			]
+		);
+
+		$this->assertTrue( grant_super_admin( $admin->ID ) );
+		$stale_copy = get_super_admins();
+		$this->assertContains( $admin->user_login, $stale_copy );
+
+		$this->assertTrue( revoke_super_admin( $admin->ID ) );
+		update_site_option( 'site_admins', $stale_copy );
+
+		$this->assertNotContains( $admin->user_login, get_super_admins(), 'The revocation outlasts the earlier grant.' );
+		$this->assertNotContains( $admin->user_login, $this->stored_super_admin_logins( get_current_network_id() ) );
+		$this->assertFalse( is_super_admin( $admin->ID ) );
+	}
+
+	public function test__remove__a_confirmed_retry_without_a_change_still_ends_an_earlier_grant(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$support_id = User::add( [
+			'user_email' => 'retried-removal@automattic.com',
+			'user_login' => 'vip_retried_support',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+		$network_id = get_current_network_id();
+
+		$stale_copy = get_super_admins();
+		$this->assertContains( 'vip_retried_support', $stale_copy );
+
+		// An earlier attempt already removed the login from storage without firing any action.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Simulate the partial write of an unconfirmed attempt.
+		$wpdb->update(
+			$wpdb->sitemeta,
+			// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Match the stored option format.
+			[ 'meta_value' => maybe_serialize( [ 'admin' ] ) ],
+			[
+				'site_id'  => $network_id,
+				'meta_key' => 'site_admins',
+			]
+		);
+
+		// WordPress asked to grant the login again, but that write did not complete, so the
+		// exemption is still pending when the retry confirms the login is absent.
+		do_action( 'grant_super_admin', $support_id );
+
+		$this->assertTrue( User::remove( $support_id, 'id' ), 'The retry confirms the login is absent.' );
+
+		update_site_option( 'site_admins', $stale_copy );
+
+		$this->assertNotContains( 'vip_retried_support', get_super_admins(), 'The confirmed removal outlasts the pending grant.' );
+		$this->assertNotContains( 'vip_retried_support', $this->stored_super_admin_logins( $network_id ) );
+	}
+
+	public function test__remove__revokes_from_the_stored_lists_not_the_validated_list(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$support_id = User::add( [
+			'user_email' => 'fresh-revocation@automattic.com',
+			'user_login' => 'vip_fresh_revoke',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+		$network_id = get_current_network_id();
+
+		$this->assertSame( [ 'admin', 'vip_fresh_revoke' ], get_super_admins() );
+
+		// Another request adds an administrator without touching this request's validated list.
+		$stored_list = [ 'admin', 'other-admin', 'vip_fresh_revoke' ];
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Simulate a concurrent write that bypasses the option API.
+		$wpdb->update(
+			$wpdb->sitemeta,
+			// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Match the stored option format.
+			[ 'meta_value' => maybe_serialize( $stored_list ) ],
+			[
+				'site_id'  => $network_id,
+				'meta_key' => 'site_admins',
+			]
+		);
+		wp_cache_delete( "$network_id:site_admins", 'site-options' );
+
+		$this->assertTrue( User::remove( $support_id, 'id' ) );
+
+		$this->assertSame( [ 'admin', 'other-admin' ], $this->stored_super_admin_logins( $network_id ), 'The revocation reads the stored lists and keeps the concurrent change.' );
+		$this->assertNotContains( 'vip_fresh_revoke', get_super_admins() );
 	}
 }

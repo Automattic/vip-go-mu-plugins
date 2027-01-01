@@ -133,8 +133,24 @@ class User {
 	/** @var array<int, true> Rejected role assignments awaiting a possible user_register action. */
 	private array $pending_support_registrations = [];
 
-	/** Networks whose administrator lists could not be read in this request. */
-	private array $failed_super_admin_reads = [];
+	/**
+	 * Stored administrator rows per network, as last read from the primary in this request.
+	 *
+	 * Checks reuse them instead of querying again. Every write clears them, and mutation
+	 * and revocation confirmation reads bypass them.
+	 *
+	 * @var array<int, array>
+	 */
+	private static array $validated_super_admin_rows = [];
+
+	/** @var array<int, true> Networks whose administrator lists could not be read in this request. */
+	private static array $failed_super_admin_reads = [];
+
+	/** @var array<int, string[]> Logins seen in stored administrator lists in this request. */
+	private static array $seen_super_admin_logins = [];
+
+	/** @var array<int, string[]> Logins WordPress was asked to grant in this request, until the grant is written. */
+	private static array $requested_super_admin_grants = [];
 
 	/**
 	 * Initiate an instance of this class if one doesn't
@@ -163,6 +179,11 @@ class User {
 			add_filter( 'pre_site_option_site_admins', [ $this, 'filter_primary_super_admins' ], 10, 4 );
 			add_filter( 'site_option_site_admins', [ $this, 'filter_super_admins_without_default' ], PHP_INT_MIN, 3 );
 			add_filter( 'pre_update_site_option_site_admins', [ $this, 'guard_super_admin_update' ], PHP_INT_MAX, 4 );
+			add_action( 'grant_super_admin', [ $this, 'action_grant_super_admin' ] );
+			add_action( 'revoked_super_admin', [ $this, 'action_revoked_super_admin' ] );
+			add_action( 'add_site_option_site_admins', [ $this, 'action_site_admins_added' ], 10, 3 );
+			add_action( 'update_site_option_site_admins', [ $this, 'action_site_admins_updated' ], 10, 4 );
+			add_action( 'delete_site_option_site_admins', [ $this, 'action_site_admins_deleted' ], 10, 2 );
 		}
 
 		add_action( 'admin_notices', array( $this, 'action_admin_notices' ) );
@@ -1137,10 +1158,16 @@ class User {
 				"SELECT RELEASE_LOCK(%s), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
 				$lock_name
 			) );
+			// The writes above bypass the option actions, and may have been partial.
+			self::clear_validated_super_admin_rows( $network_id );
 		}
 
 		if ( true === $result ) {
 			do_action( 'revoked_super_admin', $user->ID );
+		} elseif ( false === $result ) {
+			// Confirmed absent without a change, so no action fired: an earlier grant still must not
+			// authorize a stale copy to restore the login whose account is about to be deleted.
+			self::forget_super_admin_grants( [ $user->user_login ], $network_id );
 		}
 
 		return is_wp_error( $result ) ? $result : true;
@@ -1254,7 +1281,7 @@ class User {
 			return $pre;
 		}
 
-		$rows = $this->read_super_admin_option_rows( (int) $network_id );
+		$rows = self::get_validated_super_admin_rows( (int) $network_id );
 		if ( is_wp_error( $rows ) ) {
 			return [];
 		}
@@ -1276,7 +1303,7 @@ class User {
 			return $value;
 		}
 
-		$rows = $this->read_super_admin_option_rows( (int) $network_id );
+		$rows = self::get_validated_super_admin_rows( (int) $network_id );
 		if ( is_wp_error( $rows ) ) {
 			return [];
 		}
@@ -1285,25 +1312,145 @@ class User {
 	}
 
 	/**
+	 * Returns the administrator rows validated for this request, reading the primary only once per network.
+	 *
+	 * Any write to the lists clears them, so the next check reads again. Mutation and
+	 * revocation confirmation reads call read_stored_super_admin_rows() directly instead.
+	 *
+	 * @param int $network_id Network ID.
+	 * @return array|WP_Error Stored rows, or a read error.
+	 */
+	private static function get_validated_super_admin_rows( int $network_id ) {
+		if ( ! array_key_exists( $network_id, self::$validated_super_admin_rows ) ) {
+			$rows = self::read_stored_super_admin_rows( $network_id );
+			if ( is_wp_error( $rows ) ) {
+				self::$failed_super_admin_reads[ $network_id ] = true;
+				return $rows;
+			}
+
+			self::$validated_super_admin_rows[ $network_id ] = $rows;
+		}
+
+		return self::$validated_super_admin_rows[ $network_id ];
+	}
+
+	private static function clear_validated_super_admin_rows( int $network_id ): void {
+		unset( self::$validated_super_admin_rows[ $network_id ] );
+	}
+
+	/**
 	 * Keep the old value if an earlier read in this request could not establish the list.
 	 * WordPress treats an unchanged value as a no-op before attempting an update or add.
 	 */
 	public function guard_super_admin_update( $value, $old_value, $option, $network_id ) {
-		return isset( $this->failed_super_admin_reads[ $network_id ] ) ? $old_value : $value;
-	}
-
-	/** Record failures for the entire request: a retry may succeed after Core already computed a new list. */
-	private function read_super_admin_option_rows( int $network_id ) {
-		$rows = self::read_stored_super_admin_rows( $network_id );
-		if ( is_wp_error( $rows ) ) {
-			$this->failed_super_admin_reads[ $network_id ] = true;
+		$network_id = (int) $network_id;
+		if ( isset( self::$failed_super_admin_reads[ $network_id ] ) ) {
+			return $old_value;
 		}
 
-		return $rows;
+		// Mutations compare against the primary, never against the request's validated list.
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			self::$failed_super_admin_reads[ $network_id ] = true;
+			return $old_value;
+		}
+
+		self::$validated_super_admin_rows[ $network_id ] = $rows;
+
+		if ( ! is_array( $value ) ) {
+			return $value;
+		}
+
+		return self::without_restored_logins( $value, $network_id, $rows );
+	}
+
+	/**
+	 * Drop logins that only a stale copy of the list could write back.
+	 *
+	 * WordPress writes the whole list from a copy it read earlier in the request. If a Support
+	 * removal was confirmed in between, that copy would restore the removed login, which can
+	 * outlive the deleted account. A login this request saw stored, that is no longer stored,
+	 * is therefore removed unless WordPress was asked to grant it again after the removal.
+	 * Every other change in the copy is kept.
+	 *
+	 * @param array $value      List to be written.
+	 * @param int   $network_id Network ID.
+	 * @param array $rows       Rows freshly read from the primary.
+	 * @return array The list without restored logins.
+	 */
+	private static function without_restored_logins( array $value, int $network_id, array $rows ) {
+		if ( $rows ) {
+			$stored = [];
+			foreach ( $rows as $row ) {
+				$stored = array_merge( $stored, $row->admins );
+			}
+		} else {
+			// WordPress grants the login 'admin' when no list is stored.
+			$stored = [ 'admin' ];
+		}
+
+		$restored = array_diff(
+			$value,
+			$stored,
+			self::$requested_super_admin_grants[ $network_id ] ?? []
+		);
+		$restored = array_intersect( $restored, self::$seen_super_admin_logins[ $network_id ] ?? [] );
+
+		if ( ! $restored ) {
+			return $value;
+		}
+
+		return array_diff( $value, $restored );
+	}
+
+	/** A later grant may legitimately write a login that was removed earlier in this request. */
+	public function action_grant_super_admin( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( $user ) {
+			self::$requested_super_admin_grants[ get_current_network_id() ][] = $user->user_login;
+		}
+	}
+
+	/** The exemption ends with the removal, so a stale copy cannot lean on an earlier grant. */
+	public function action_revoked_super_admin( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( $user ) {
+			self::forget_super_admin_grants( [ $user->user_login ], get_current_network_id() );
+		}
+	}
+
+	private static function forget_super_admin_grants( array $logins, int $network_id ): void {
+		$grants = self::$requested_super_admin_grants[ $network_id ] ?? [];
+		if ( array_intersect( $logins, $grants ) ) {
+			self::$requested_super_admin_grants[ $network_id ] = array_values( array_diff( $grants, $logins ) );
+		}
+	}
+
+	/** The grant is stored from now on, so its exemption from the stale-copy check ends with the write. */
+	public function action_site_admins_added( $option, $value, $network_id ) {
+		self::finish_super_admin_write( $value, (int) $network_id );
+	}
+
+	public function action_site_admins_updated( $option, $value, $old_value, $network_id ) {
+		self::finish_super_admin_write( $value, (int) $network_id );
+	}
+
+	public function action_site_admins_deleted( $option, $network_id ) {
+		self::clear_validated_super_admin_rows( (int) $network_id );
+	}
+
+	private static function finish_super_admin_write( $value, int $network_id ): void {
+		if ( is_array( $value ) ) {
+			self::forget_super_admin_grants( $value, $network_id );
+		}
+
+		self::clear_validated_super_admin_rows( $network_id );
 	}
 
 	/**
 	 * Read all matching rows directly from the primary, bypassing lockout filters and cache.
+	 *
+	 * Remembers every login seen so that a later write can recognize a stale copy.
 	 *
 	 * @param int $network_id Current network ID.
 	 * @return array|WP_Error Stored rows and their decoded lists, or a read error.
@@ -1328,6 +1475,11 @@ class User {
 			if ( ! is_array( $row->admins ) ) {
 				return self::revocation_error( 'The stored network administrator list is invalid.' );
 			}
+
+			self::$seen_super_admin_logins[ $network_id ] = array_values( array_unique( array_merge(
+				self::$seen_super_admin_logins[ $network_id ] ?? [],
+				$row->admins
+			) ) );
 		}
 
 		return $rows;
