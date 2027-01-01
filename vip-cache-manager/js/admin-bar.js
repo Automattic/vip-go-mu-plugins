@@ -9,6 +9,10 @@
 			},
 			body: JSON.stringify( { ...data } )
 		} );
+		if ( ! response.ok ) {
+			throw new Error( 'Page cache purge request failed' );
+		}
+
 		return response.json();
 	}
 
@@ -20,16 +24,41 @@
 	/**
 	 * Grab all the necessary URLs (incl. scripts and CSS) for the purge.
 	 */
-	const getURLsToPurge = () => {
-		const fullUrl = document.location.toString();
-		const ampURL = ( document.location.origin + document.location.pathname ).replace(/\/$/, '' ) + '/amp/';
+	const getURLsToPurge = ( maxUrls ) => {
+		const urls = new Set();
+		const addURL = ( url ) => {
+			url.search = '';
+			url.hash = '';
+			urls.add( url.href );
+		};
 
-		return [ fullUrl, ampURL ].concat(
-			Array.from( document.querySelectorAll( 'script[src]' ) ).map( ( { src } ) => src ),
-			Array.from( document.querySelectorAll( 'link[rel=stylesheet]' ) ).map( ( { href } ) => href )
-		)
-			.filter( url => url.includes( document.location.hostname ) );
-	}
+		const pageURL = new URL( document.location.href );
+		addURL( pageURL );
+
+		if ( urls.size < maxUrls ) {
+			const ampURL = new URL( pageURL );
+			ampURL.pathname = pageURL.pathname.replace( /\/$/, '' ) + '/amp/';
+			addURL( ampURL );
+		}
+
+		for ( const asset of document.querySelectorAll( 'script[src], link[rel=stylesheet]' ) ) {
+			if ( urls.size >= maxUrls ) {
+				break;
+			}
+
+			let url;
+			try {
+				url = new URL( asset.src || asset.href, document.baseURI );
+			} catch {
+				continue;
+			}
+			if ( url.hostname === document.location.hostname && [ 'http:', 'https:' ].includes( url.protocol ) ) {
+				addURL( url );
+			}
+		}
+
+		return Array.from( urls );
+	};
 
 	/**
 	 * Cache purge click handler.
@@ -43,20 +72,23 @@
 			return;
 		}
 
-		let { nonce = '', ajaxurl = '' } = window.VIPPagePurge || {};
+		const { nonce = '', ajaxurl = '', maxUrls = 100 } = window.VIPPagePurge || {};
 
-		if ( !( nonce && ajaxurl ) ) {
+		if ( ! ( nonce && ajaxurl ) ) {
 			alert( 'VIP Cache Manager: page cache purging disabled' );
+			return;
 		}
 
 		purgeInProgress = true;
 
-		const urls = getURLsToPurge();
-
 		try {
-			const { data } = await postData( ajaxurl, { nonce, urls } );
+			const urls = getURLsToPurge( maxUrls );
+			const { success, data } = await postData( ajaxurl, { nonce, urls } );
+			if ( success !== true || ! data?.result || data.page_purged !== true ) {
+				throw new Error( 'Page cache purge was not accepted' );
+			}
 
-			btn.textContent = data.result || 'Success';
+			btn.textContent = data.result;
 			btn.disabled = true;
 			btn.removeEventListener( 'click', onClickHandler );
 		} catch {
