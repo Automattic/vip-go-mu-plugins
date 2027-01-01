@@ -1618,8 +1618,9 @@ class WPCOM_VIP_Cache_Manager {
 
 		foreach ( $this->get_other_site_paths( $host ) as $other_path ) {
 			if ( null === $other_path ) {
-				// Registered routes are sufficient here only for the site's own
-				// registered host. They cannot establish ownership of a mapped host.
+				// Fall back to registered routes only on the site's exact registered host.
+				// A www variant is a mapped host too: the registered routes cannot rule
+				// out another site's mapped home there when the scan is incomplete.
 				$current_site = get_site();
 				if ( ! $current_site || strtolower( $current_site->domain ) !== $host ) {
 					return [

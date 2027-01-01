@@ -532,6 +532,65 @@ class VIP_Go_Cache_Manager_Test extends WP_UnitTestCase {
 		}
 	}
 
+	public function test_large_network_restricts_www_purges_with_a_mapped_only_conflict(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		$admin      = self::factory()->user->create();
+		$site_id    = self::factory()->blog->create( [
+			'domain'  => 'brand.example.test',
+			'path'    => '/',
+			'user_id' => $admin,
+		] );
+		$other_site = self::factory()->blog->create( [
+			'domain' => 'elsewhere.example.test',
+			'path'   => '/',
+		] );
+		update_blog_option( $site_id, 'home', 'https://www.brand.example.test' );
+		update_blog_option( $other_site, 'home', 'https://www.brand.example.test/child' );
+
+		$fake_sites = $this->simulate_large_network( ... );
+		switch_to_blog( $site_id );
+		wp_set_current_user( $admin );
+		add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
+		try {
+			$this->assertSame( [ 'url' ], $this->get_rendered_purge_actions() );
+			$this->assertFalse( $this->can_purge( 'site' ) );
+		} finally {
+			remove_filter( 'sites_pre_query', $fake_sites, 10 );
+			restore_current_blog();
+		}
+	}
+
+	public function test_www_subdirectory_purges_require_a_complete_scan(): void {
+		if ( ! is_multisite() || is_subdomain_install() ) {
+			$this->markTestSkipped( 'Requires a subdirectory multisite.' );
+		}
+
+		$admin   = self::factory()->user->create();
+		$site_id = self::factory()->blog->create( [
+			'domain'  => 'brand.example.test',
+			'path'    => '/news/',
+			'user_id' => $admin,
+		] );
+		update_blog_option( $site_id, 'home', 'https://www.brand.example.test/news' );
+
+		$fake_sites = $this->simulate_large_network( ... );
+		switch_to_blog( $site_id );
+		wp_set_current_user( $admin );
+		try {
+			$this->assertSame( [ 'site', 'url', 'origin', 'uploads', 'static', 'private' ], $this->get_rendered_purge_actions() );
+
+			add_filter( 'sites_pre_query', $fake_sites, 10, 2 );
+			$this->assertSame( [ 'url' ], $this->get_rendered_purge_actions() );
+			$this->assertFalse( $this->can_purge( 'site' ) );
+		} finally {
+			remove_filter( 'sites_pre_query', $fake_sites, 10 );
+			restore_current_blog();
+		}
+	}
+
 	private function simulate_large_network( $results, $query ) {
 		// Supply an oversized network at the site-query boundary without creating 101 sites.
 		if ( ! empty( $query->query_vars['domain'] ) || [ get_current_blog_id() ] !== $query->query_vars['site__not_in'] ) {
