@@ -153,6 +153,16 @@ class User {
 	private static array $requested_super_admin_grants = [];
 
 	/**
+	 * Networks whose revocation lock this request holds across a whole-list write, keyed by network ID.
+	 *
+	 * @var array<int, string> Network ID to the lock name this request must release.
+	 */
+	private static array $held_super_admin_write_locks = [];
+
+	/** Seconds a whole-list write waits for a Support revocation that holds the lock in another request. */
+	private const SUPER_ADMIN_WRITE_LOCK_TIMEOUT = 1;
+
+	/**
 	 * Initiate an instance of this class if one doesn't
 	 * exist already. Return the User instance.
 	 *
@@ -184,6 +194,7 @@ class User {
 			add_action( 'add_site_option_site_admins', [ $this, 'action_site_admins_added' ], 10, 3 );
 			add_action( 'update_site_option_site_admins', [ $this, 'action_site_admins_updated' ], 10, 4 );
 			add_action( 'delete_site_option_site_admins', [ $this, 'action_site_admins_deleted' ], 10, 2 );
+			add_action( 'shutdown', [ static::class, 'release_super_admin_write_locks' ] );
 		}
 
 		add_action( 'admin_notices', array( $this, 'action_admin_notices' ) );
@@ -1139,7 +1150,7 @@ class User {
 	private static function revoke_stored_super_admin( WP_User $user, int $network_id ) {
 		global $wpdb;
 
-		$lock_name = hash( 'sha256', DB_NAME . ':' . $wpdb->sitemeta . ':' . $network_id . ':site_admins' );
+		$lock_name = self::super_admin_lock_name( $network_id );
 		// The zero-row aggregate routes through the sitemeta writer even when the option is absent.
 		// Reject re-entry: MySQL otherwise allows the session to acquire the same lock again.
 		$locked = self::read_revocation_lock( $wpdb->prepare(
@@ -1232,6 +1243,13 @@ class User {
 
 		// A retry cannot distinguish an earlier unconfirmed write from a grant already absent.
 		return $changed;
+	}
+
+	/** Name of the writer-session lock that serializes every change to a network's administrator list. */
+	private static function super_admin_lock_name( int $network_id ): string {
+		global $wpdb;
+
+		return hash( 'sha256', DB_NAME . ':' . $wpdb->sitemeta . ':' . $network_id . ':site_admins' );
 	}
 
 	private static function owns_super_admin_revocation_lock( string $lock_name ): bool {
@@ -1339,8 +1357,14 @@ class User {
 	}
 
 	/**
-	 * Keep the old value if an earlier read in this request could not establish the list.
-	 * WordPress treats an unchanged value as a no-op before attempting an update or add.
+	 * Validate a whole-list write against the primary while holding the network revocation lock,
+	 * until WordPress has persisted the list or decided not to.
+	 *
+	 * A Support removal confirms its revocation under the same lock, so none can complete in
+	 * between this validation and the write that would restore the removed login: a removal in
+	 * this request is refused, and one in another request fails closed and keeps the account for a
+	 * later attempt. A removal holding the lock in another request makes this write wait briefly,
+	 * then drop its change rather than race it.
 	 */
 	public function guard_super_admin_update( $value, $old_value, $option, $network_id ) {
 		$network_id = (int) $network_id;
@@ -1348,20 +1372,125 @@ class User {
 			return $old_value;
 		}
 
+		if ( ! self::hold_super_admin_write_lock( $network_id ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Surface an administrator change that was not written.
+			error_log( 'VIP Support: dropped a network administrator list change because a Support revocation is in progress.' );
+			return $old_value;
+		}
+
 		// Mutations compare against the primary, never against the request's validated list.
 		$rows = self::read_stored_super_admin_rows( $network_id );
 		if ( is_wp_error( $rows ) ) {
 			self::$failed_super_admin_reads[ $network_id ] = true;
+			self::release_super_admin_write_lock( $network_id );
 			return $old_value;
 		}
 
 		self::$validated_super_admin_rows[ $network_id ] = $rows;
 
-		if ( ! is_array( $value ) ) {
-			return $value;
+		$guarded = is_array( $value ) ? self::without_restored_logins( $value, $network_id, $rows ) : $value;
+
+		// WordPress fires no post-write action for a write that changes nothing, so end the hold here.
+		if ( self::whole_list_write_changes_nothing( $guarded, $old_value, $rows ) ) {
+			self::release_super_admin_write_lock( $network_id );
 		}
 
-		return self::without_restored_logins( $value, $network_id, $rows );
+		return $guarded;
+	}
+
+	/**
+	 * Whether WordPress's write would change no stored row, which it reports as a failure that
+	 * fires no post-write action: the value is unchanged, the update matches no row, or it would
+	 * rewrite the row byte-identically.
+	 */
+	private static function whole_list_write_changes_nothing( $value, $old_value, array $rows ): bool {
+		if ( $value === $old_value || maybe_serialize( $value ) === maybe_serialize( $old_value ) ) {
+			return true;
+		}
+
+		if ( ! $rows ) {
+			// WordPress inserts a row when the old value is false; otherwise its update matches nothing.
+			return false !== $old_value;
+		}
+
+		$serialized = maybe_serialize( sanitize_option( 'site_admins', $value ) );
+		foreach ( $rows as $row ) {
+			if ( $row->meta_value !== $serialized ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Hold the network revocation lock across the whole-list write that follows.
+	 *
+	 * A lock this session already owns, from the revocation running it or from an earlier write
+	 * whose end WordPress did not report, is reused without acquiring it again.
+	 *
+	 * @return bool Whether this session holds the lock for the write.
+	 */
+	private static function hold_super_admin_write_lock( int $network_id ): bool {
+		global $wpdb;
+
+		if ( isset( self::$held_super_admin_write_locks[ $network_id ] ) ) {
+			return true;
+		}
+
+		$lock_name = self::super_admin_lock_name( $network_id );
+		$state     = self::read_revocation_lock( $wpdb->prepare(
+			"SELECT IF( IS_USED_LOCK(%s) = CONNECTION_ID(), 2, GET_LOCK(%s, %d) ), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+			$lock_name,
+			$lock_name,
+			self::SUPER_ADMIN_WRITE_LOCK_TIMEOUT
+		) );
+
+		if ( '2' === (string) $state ) {
+			return true;
+		}
+
+		if ( '1' !== (string) $state ) {
+			return false;
+		}
+
+		self::$held_super_admin_write_locks[ $network_id ] = $lock_name;
+		return true;
+	}
+
+	/** End the hold this request took for a whole-list write. Nothing happens for a lock its revocation owns. */
+	private static function release_super_admin_write_lock( int $network_id ): void {
+		global $wpdb;
+
+		if ( ! isset( self::$held_super_admin_write_locks[ $network_id ] ) ) {
+			return;
+		}
+
+		$lock_name = self::$held_super_admin_write_locks[ $network_id ];
+		unset( self::$held_super_admin_write_locks[ $network_id ] );
+
+		$released = self::read_revocation_lock( $wpdb->prepare(
+			"SELECT IF( IS_USED_LOCK(%s) = CONNECTION_ID(), RELEASE_LOCK(%s), 0 ), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+			$lock_name,
+			$lock_name
+		) );
+
+		if ( '1' !== (string) $released ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Surface a write that ended without the lock it was validated under.
+			error_log( 'VIP Support: lost the network administrator revocation lock during a whole-list write.' );
+		}
+	}
+
+	/**
+	 * Release every whole-list write lock this request still holds.
+	 *
+	 * Runs on shutdown, in case WordPress never persisted or skipped the write and so fired no
+	 * post-write action.
+	 */
+	public static function release_super_admin_write_locks(): void {
+		foreach ( array_keys( self::$held_super_admin_write_locks ) as $network_id ) {
+			self::release_super_admin_write_lock( (int) $network_id );
+		}
 	}
 
 	/**
@@ -1436,7 +1565,9 @@ class User {
 	}
 
 	public function action_site_admins_deleted( $option, $network_id ) {
-		self::clear_validated_super_admin_rows( (int) $network_id );
+		$network_id = (int) $network_id;
+		self::clear_validated_super_admin_rows( $network_id );
+		self::release_super_admin_write_lock( $network_id );
 	}
 
 	private static function finish_super_admin_write( $value, int $network_id ): void {
@@ -1445,6 +1576,7 @@ class User {
 		}
 
 		self::clear_validated_super_admin_rows( $network_id );
+		self::release_super_admin_write_lock( $network_id );
 	}
 
 	/**

@@ -16,7 +16,7 @@ class VIP_Test_Listener implements TestListener {
 
 	/** Request-scoped state that production discards with the request, while the suite shares one process. */
 	private const REQUEST_STATE = [
-		User::class => [ 'validated_super_admin_rows', 'failed_super_admin_reads', 'seen_super_admin_logins', 'requested_super_admin_grants' ],
+		User::class => [ 'validated_super_admin_rows', 'failed_super_admin_reads', 'seen_super_admin_logins', 'requested_super_admin_grants', 'held_super_admin_write_locks' ],
 	];
 
 	public function startTestSuite( TestSuite $suite ): void {
@@ -36,6 +36,8 @@ class VIP_Test_Listener implements TestListener {
 		// Request state and mocked constants never leak into the next test, whatever order the tests run in.
 		$_SERVER = self::$server;
 		Constant_Mocker::clear();
+		// Locks are held by the database session, which outlives the rolled-back test transaction.
+		User::release_super_admin_write_locks();
 		$this->reset_request_state();
 	}
 

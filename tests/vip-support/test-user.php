@@ -931,6 +931,164 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 		$this->assertSame( [ 'admin', 'unrelated-admin' ], $this->stored_super_admin_logins( get_current_network_id() ), 'The removed login stays absent from storage.' );
 	}
 
+	public function test__remove__a_revocation_cannot_interleave_with_a_whole_list_write(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$support_id = User::add( [
+			'user_email' => 'racing-revocation@automattic.com',
+			'user_login' => 'vip_racing_support',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+		$network_id = get_current_network_id();
+
+		// An unrelated administrator update starts from the list it read before the removal.
+		$stale_copy = get_super_admins();
+		$this->assertContains( 'vip_racing_support', $stale_copy );
+		$stale_copy[] = 'unrelated-admin';
+
+		// Another request confirms the removal after WordPress has validated the copy and just before it writes.
+		$interleaved    = null;
+		$injecting      = false;
+		$inject_removal = static function ( $query ) use ( $wpdb, $support_id, &$interleaved, &$injecting ) {
+			if ( $injecting || null !== $interleaved ) {
+				return $query;
+			}
+
+			$is_core_write = str_starts_with( $query, "UPDATE `$wpdb->sitemeta` SET `meta_value`" )
+				&& str_contains( $query, "`meta_key` = 'site_admins'" );
+			if ( ! $is_core_write ) {
+				return $query;
+			}
+
+			$injecting   = true;
+			$interleaved = User::remove( $support_id, 'id' );
+			$injecting   = false;
+
+			return $query;
+		};
+		add_filter( 'query', $inject_removal );
+
+		try {
+			$this->assertTrue( update_site_option( 'site_admins', $stale_copy ) );
+		} finally {
+			remove_filter( 'query', $inject_removal );
+		}
+
+		$this->assertWPError( $interleaved, 'The removal is refused while the write is pending instead of confirming a revocation it would undo.' );
+		$this->assertSame( 'support-super-admin-revoke-failed', $interleaved->get_error_code() );
+		$this->assertInstanceOf( \WP_User::class, get_userdata( $support_id ), 'An unconfirmed removal keeps the account.' );
+		$this->assertSame( [ 'admin', 'vip_racing_support', 'unrelated-admin' ], $this->stored_super_admin_logins( $network_id ) );
+
+		// The write has ended, so the retried removal is confirmed and leaves the unrelated change in place.
+		$this->assertTrue( User::remove( $support_id, 'id' ), 'The lock ended with the write.' );
+		$this->assertSame( [ 'admin', 'unrelated-admin' ], $this->stored_super_admin_logins( $network_id ) );
+	}
+
+	public function test_a_whole_list_write_waits_for_a_revocation_held_by_another_request(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'admin', 'other-admin' ] );
+		$network_id = get_current_network_id();
+
+		// A second database session stands in for the request whose revocation holds the lock.
+		$other_request = new \wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock_name     = ( new \ReflectionMethod( User::class, 'super_admin_lock_name' ) )->invoke( null, $network_id );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Hold the lock from a session that is not this one.
+		$this->assertSame( '1', (string) $other_request->get_var( $other_request->prepare( 'SELECT GET_LOCK(%s, 0)', $lock_name ) ) );
+
+		$updated = [ 'admin', 'other-admin', 'unrelated-admin' ];
+		try {
+			$this->assertFalse( update_site_option( 'site_admins', $updated ), 'The change is dropped rather than written beside the revocation.' );
+			$this->assertSame( [ 'admin', 'other-admin' ], $this->stored_super_admin_logins( $network_id ), 'Nothing was written while the other request held the lock.' );
+		} finally {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Release the lock held on behalf of the other request.
+			$other_request->query( $other_request->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+			$other_request->close();
+		}
+
+		$this->assertTrue( update_site_option( 'site_admins', $updated ), 'The change succeeds once the revocation is over.' );
+		$this->assertSame( $updated, $this->stored_super_admin_logins( $network_id ) );
+	}
+
+	public function test_a_whole_list_write_with_nothing_to_persist_does_not_keep_the_lock(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$support_id = User::add( [
+			'user_email' => 'unchanged-list@automattic.com',
+			'user_login' => 'vip_unchanged_support',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+		$network_id = get_current_network_id();
+
+		// This request's validated copy still holds a login that another request has already removed.
+		$this->assertSame( [ 'admin', 'vip_unchanged_support' ], get_super_admins() );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Simulate the stored write of a revocation in another request.
+		$wpdb->update(
+			$wpdb->sitemeta,
+			// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Match the stored option format.
+			[ 'meta_value' => maybe_serialize( [ 'admin' ] ) ],
+			[
+				'site_id'  => $network_id,
+				'meta_key' => 'site_admins',
+			]
+		);
+
+		// WordPress finds the stored value already identical and fires no post-write action.
+		$this->assertFalse( update_site_option( 'site_admins', [ 'admin' ] ) );
+
+		// The hold ended with the decision not to write, so a removal in this same request can take the lock.
+		$this->assertTrue( User::remove( $support_id, 'id' ) );
+		$this->assertSame( [ 'admin' ], $this->stored_super_admin_logins( $network_id ) );
+	}
+
+	public function test_a_whole_list_write_matching_no_stored_row_does_not_keep_the_lock(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$support_id = User::add( [
+			'user_email' => 'orphaned-list@automattic.com',
+			'user_login' => 'vip_orphaned_support',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+		$network_id = get_current_network_id();
+
+		// This request's copy still reports a list that another request has since removed entirely.
+		$this->assertSame( [ 'admin', 'vip_orphaned_support' ], get_super_admins() );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Simulate another request deleting the stored list.
+		$wpdb->delete(
+			$wpdb->sitemeta,
+			[
+				'site_id'  => $network_id,
+				'meta_key' => 'site_admins',
+			]
+		);
+
+		// WordPress updates no row, reports the failure, and fires no post-write action.
+		$this->assertFalse( update_site_option( 'site_admins', [ 'admin', 'unrelated-admin' ] ) );
+
+		// The hold ended with the failed write, so a removal in this same request can take the lock.
+		$this->assertTrue( User::remove( $support_id, 'id' ) );
+	}
+
 	public function test__remove__a_grant_after_revocation_still_stores_the_login(): void {
 		if ( ! is_multisite() ) {
 			$this->markTestSkipped( 'Only valid for multisite' );
