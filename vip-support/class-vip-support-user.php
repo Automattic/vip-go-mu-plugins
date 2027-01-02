@@ -190,7 +190,9 @@ class User {
 			add_filter( 'site_option_site_admins', [ $this, 'filter_super_admins_without_default' ], PHP_INT_MIN, 3 );
 			add_filter( 'pre_update_site_option_site_admins', [ $this, 'guard_super_admin_update' ], PHP_INT_MAX, 4 );
 			add_action( 'grant_super_admin', [ $this, 'action_grant_super_admin' ] );
+			add_action( 'granted_super_admin', [ $this, 'action_granted_super_admin' ] );
 			add_action( 'revoked_super_admin', [ $this, 'action_revoked_super_admin' ] );
+			add_action( 'revoked_super_admin', [ $this, 'action_revoked_super_admin_confirmed' ] );
 			add_action( 'add_site_option_site_admins', [ $this, 'action_site_admins_added' ], 10, 3 );
 			add_action( 'update_site_option_site_admins', [ $this, 'action_site_admins_updated' ], 10, 4 );
 			add_action( 'delete_site_option_site_admins', [ $this, 'action_site_admins_deleted' ], 10, 2 );
@@ -1210,7 +1212,8 @@ class User {
 			}
 
 			if ( ! $changed ) {
-				if ( get_site_option( 'admin_email' ) === $user->user_email ) {
+				// WordPress protected this grant until 6.9, comparing the addresses case-insensitively.
+				if ( 0 === strcasecmp( (string) $user->user_email, (string) get_site_option( 'admin_email' ) ) ) {
 					return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
 				}
 				do_action( 'revoke_super_admin', $user->ID );
@@ -1391,8 +1394,11 @@ class User {
 		$guarded = is_array( $value ) ? self::without_restored_logins( $value, $network_id, $rows ) : $value;
 
 		// WordPress fires no post-write action for a write that changes nothing, so end the hold here.
+		// Returning the old value makes WordPress skip the write as well: its own comparison would
+		// otherwise issue an unlocked update from this request's stale copy of the list.
 		if ( self::whole_list_write_changes_nothing( $guarded, $old_value, $rows ) ) {
 			self::release_super_admin_write_lock( $network_id );
+			return $old_value;
 		}
 
 		return $guarded;
@@ -1508,19 +1514,9 @@ class User {
 	 * @return array The list without restored logins.
 	 */
 	private static function without_restored_logins( array $value, int $network_id, array $rows ) {
-		if ( $rows ) {
-			$stored = [];
-			foreach ( $rows as $row ) {
-				$stored = array_merge( $stored, $row->admins );
-			}
-		} else {
-			// WordPress grants the login 'admin' when no list is stored.
-			$stored = [ 'admin' ];
-		}
-
 		$restored = array_diff(
 			$value,
-			$stored,
+			self::stored_super_admin_logins( $rows ),
 			self::$requested_super_admin_grants[ $network_id ] ?? []
 		);
 		$restored = array_intersect( $restored, self::$seen_super_admin_logins[ $network_id ] ?? [] );
@@ -1532,7 +1528,26 @@ class User {
 		return array_diff( $value, $restored );
 	}
 
-	/** A later grant may legitimately write a login that was removed earlier in this request. */
+	/**
+	 * Every login the stored lists hold, as WordPress treats them.
+	 *
+	 * WordPress grants the login 'admin' when no list is stored.
+	 */
+	private static function stored_super_admin_logins( array $rows ): array {
+		$stored = [];
+		foreach ( $rows as $row ) {
+			$stored = array_merge( $stored, $row->admins );
+		}
+
+		return $rows ? $stored : [ 'admin' ];
+	}
+
+	/**
+	 * A later grant may legitimately write a login that was removed earlier in this request.
+	 *
+	 * WordPress fires this before it writes the list, and reports the grant whether or not
+	 * the write succeeded. The list is therefore confirmed from `granted_super_admin`.
+	 */
 	public function action_grant_super_admin( $user_id ) {
 		$user = get_userdata( $user_id );
 		if ( $user ) {
@@ -1540,12 +1555,150 @@ class User {
 		}
 	}
 
-	/** The exemption ends with the removal, so a stale copy cannot lean on an earlier grant. */
+	/**
+	 * The exemption ends with the removal, so a stale copy cannot lean on an earlier grant.
+	 *
+	 * WordPress fires this without checking whether the list changed. The list is therefore
+	 * confirmed from `revoked_super_admin`.
+	 */
 	public function action_revoked_super_admin( $user_id ) {
 		$user = get_userdata( $user_id );
 		if ( $user ) {
 			self::forget_super_admin_grants( [ $user->user_login ], get_current_network_id() );
 		}
+	}
+
+	/**
+	 * Confirm a grant that WordPress reported, and store the login if its write was dropped.
+	 *
+	 * `grant_super_admin()` ignores the result of `update_site_option()`, so a list change
+	 * dropped beside a Support revocation would otherwise be reported as granted. Retry the
+	 * write from fresh primary state while holding the same lock, and check the primary
+	 * afterwards: the grant, and anything else in that write, is only certain once stored.
+	 */
+	public function action_granted_super_admin( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( ! $user ) {
+			return;
+		}
+
+		self::confirm_super_admin_login( $user->user_login, true, get_current_network_id() );
+	}
+
+	/**
+	 * Confirm a revocation that WordPress reported, and remove the login if it is still stored.
+	 *
+	 * `revoke_super_admin()` ignores the result of `update_site_option()`, so a removal dropped
+	 * beside a Support revocation would otherwise be reported as revoked. Retry the write from
+	 * fresh primary state while holding the same lock, and check the primary afterwards.
+	 */
+	public function action_revoked_super_admin_confirmed( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( ! $user ) {
+			return;
+		}
+
+		self::confirm_super_admin_login( $user->user_login, false, get_current_network_id() );
+	}
+
+	/**
+	 * Make the stored list agree with a grant or revocation that WordPress reported.
+	 *
+	 * A write that was dropped cannot be told apart from a successful one here, so the primary
+	 * is read first and only a login still out of step is written, under the lock the write
+	 * shares with Support removals. Nothing is written when the stored list already agrees.
+	 * The stored list is read again afterwards: the change is only certain once it is there.
+	 */
+	private static function confirm_super_admin_login( string $login, bool $granted, int $network_id ): void {
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			self::$failed_super_admin_reads[ $network_id ] = true;
+			self::report_super_admin_write_failure( $network_id, $rows, $login, $granted );
+			return;
+		}
+
+		if ( self::stored_super_admin_list_agrees( $rows, $login, $granted ) ) {
+			return;
+		}
+
+		if ( self::hold_super_admin_write_lock( $network_id ) ) {
+			$error = self::retry_super_admin_login( $login, $granted, $network_id );
+		} else {
+			$error = new WP_Error( 'support-super-admin-write-unconfirmed', 'A Support revocation is in progress.' );
+		}
+
+		if ( is_wp_error( $error ) ) {
+			self::release_super_admin_write_lock( $network_id );
+			self::report_super_admin_write_failure( $network_id, $error, $login, $granted );
+		}
+	}
+
+	/**
+	 * Write the reported change from rows read under the lock, then confirm it on the primary.
+	 *
+	 * Whatever happened while the lock was unavailable may not be in this request's copy of
+	 * the list, so the retry is built from the stored rows alone and that copy is dropped
+	 * beforehand: WordPress would otherwise compare the retry with it and may skip the write.
+	 * A successful write ends the hold itself; the caller ends it for anything less.
+	 *
+	 * @return WP_Error|null Why the change is not stored, or null when it is.
+	 */
+	private static function retry_super_admin_login( string $login, bool $granted, int $network_id ) {
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		// Another request made the change while the lock was unavailable.
+		if ( self::stored_super_admin_list_agrees( $rows, $login, $granted ) ) {
+			self::release_super_admin_write_lock( $network_id );
+			return null;
+		}
+
+		// WordPress reads the old value through this request's validated copy, which predates the
+		// change that made the retry necessary. Drop it, so the retry is compared with the stored list.
+		self::clear_validated_super_admin_rows( $network_id );
+		wp_cache_delete( "$network_id:site_admins", 'site-options' );
+
+		$stored = self::stored_super_admin_logins( $rows );
+		if ( $granted ) {
+			$retry = array_values( array_unique( array_merge( $stored, [ $login ] ) ) );
+		} else {
+			$retry = array_values( array_diff( $stored, [ $login ] ) );
+		}
+
+		update_site_option( 'site_admins', $retry );
+
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		if ( ! self::stored_super_admin_list_agrees( $rows, $login, $granted ) ) {
+			return new WP_Error( 'support-super-admin-write-unconfirmed', 'Could not confirm the network administrator list change on the primary.' );
+		}
+
+		return null;
+	}
+
+	/** Whether the stored list already reflects the reported grant or revocation. */
+	private static function stored_super_admin_list_agrees( array $rows, string $login, bool $granted ): bool {
+		$present = in_array( $login, self::stored_super_admin_logins( $rows ), true );
+
+		return $granted === $present;
+	}
+
+	/**
+	 * Surface a grant or revocation that WordPress reported but that is not stored.
+	 *
+	 * WordPress reports the change to its caller regardless, so the failure is logged and
+	 * passed to `vip_support_super_admin_write_failed` for anyone who can act on it.
+	 */
+	private static function report_super_admin_write_failure( int $network_id, WP_Error $error, string $login, bool $granted ): void {
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Surface a reported change that is not stored.
+		error_log( sprintf( 'VIP Support: WordPress reported %s of "%s" for network %d, but it is not stored: %s', $granted ? 'the grant' : 'the revocation', $login, $network_id, $error->get_error_message() ) );
+
+		do_action( 'vip_support_super_admin_write_failed', $network_id, $login, $granted, $error );
 	}
 
 	private static function forget_super_admin_grants( array $logins, int $network_id ): void {

@@ -15,6 +15,9 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 	/** @var int Reads of the stored administrator list issued for privilege checks during a test. */
 	private $primary_admin_reads = 0;
 
+	/** @var string[] Writes WordPress issued against the stored administrator list during a test. */
+	private array $site_admin_writes = [];
+
 	public function setUp(): void {
 		parent::setUp();
 		reset_phpmailer_instance();
@@ -23,6 +26,15 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 	public function tearDown(): void {
 		reset_phpmailer_instance();
 		parent::tearDown();
+	}
+
+	/** Record every write issued against the stored administrator list, whichever code issued it. */
+	public function filter_record_site_admin_writes( $query ) {
+		if ( str_starts_with( $query, 'UPDATE ' ) && str_contains( $query, 'site_admins' ) ) {
+			$this->site_admin_writes[] = $query;
+		}
+
+		return $query;
 	}
 
 	/**
@@ -1048,7 +1060,13 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 		);
 
 		// WordPress finds the stored value already identical and fires no post-write action.
+		add_filter( 'query', array( $this, 'filter_record_site_admin_writes' ) );
 		$this->assertFalse( update_site_option( 'site_admins', [ 'admin' ] ) );
+		remove_filter( 'query', array( $this, 'filter_record_site_admin_writes' ) );
+
+		// The stale copy was never written: the write would have restored the removed login.
+		$this->assertSame( array(), $this->site_admin_writes, 'The stale copy was never written back over the stored list.' );
+		$this->assertSame( [ 'admin' ], get_super_admins(), 'WordPress reports the list as it is stored, not as it was cached.' );
 
 		// The hold ended with the decision not to write, so a removal in this same request can take the lock.
 		$this->assertTrue( User::remove( $support_id, 'id' ) );
@@ -1087,6 +1105,61 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 
 		// The hold ended with the failed write, so a removal in this same request can take the lock.
 		$this->assertTrue( User::remove( $support_id, 'id' ) );
+	}
+
+	public function test_a_whole_list_write_whose_fresh_primary_read_fails_writes_nothing_and_keeps_no_lock(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$support_id = User::add( [
+			'user_email' => 'unreadable-list@automattic.com',
+			'user_login' => 'vip_unreadable_support',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+		$network_id = get_current_network_id();
+
+		// This request's validated copy is sound; the fresh read that guards the write finds no valid row.
+		$this->assertSame( [ 'admin', 'vip_unreadable_support' ], get_super_admins() );
+
+		$primary_reads   = 0;
+		$fail_fresh_read = static function ( $query ) use ( $network_id, &$primary_reads ) {
+			$is_primary_read = str_starts_with( $query, 'SELECT meta_id, meta_value FROM ' )
+				&& str_contains( $query, "site_id = $network_id AND meta_key = 'site_admins'" );
+			if ( ! $is_primary_read ) {
+				return $query;
+			}
+
+			++$primary_reads;
+			return 'SELECT NULL AS meta_id, NULL AS meta_value';
+		};
+		add_filter( 'query', $fail_fresh_read );
+		add_filter( 'query', array( $this, 'filter_record_site_admin_writes' ) );
+		try {
+			$this->assertFalse( update_site_option( 'site_admins', [ 'admin', 'new-admin' ] ), 'WordPress reports no change for a write it could not validate.' );
+		} finally {
+			remove_filter( 'query', array( $this, 'filter_record_site_admin_writes' ) );
+			remove_filter( 'query', $fail_fresh_read );
+		}
+
+		// The validated copy is reused by the read that supplies the old value, so the only primary read is the guard's.
+		$this->assertSame( 1, $primary_reads, 'The write was validated by a fresh primary read.' );
+		$this->assertSame( array(), $this->site_admin_writes, 'An unvalidated list was never written.' );
+		$this->assertSame( [ 'admin', 'vip_unreadable_support' ], $this->stored_super_admin_logins( $network_id ), 'The stored list is unchanged.' );
+
+		// The hold ended with the failed read, so another request can take the lock at once.
+		$other_request = new \wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock_name     = ( new \ReflectionMethod( User::class, 'super_admin_lock_name' ) )->invoke( null, $network_id );
+		try {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Probe the lock from a session that is not this one.
+			$this->assertSame( '1', (string) $other_request->get_var( $other_request->prepare( 'SELECT GET_LOCK(%s, 0)', $lock_name ) ) );
+		} finally {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Release the lock taken on behalf of the other request.
+			$other_request->query( $other_request->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+			$other_request->close();
+		}
 	}
 
 	public function test__remove__a_grant_after_revocation_still_stores_the_login(): void {
@@ -1217,5 +1290,239 @@ class VIPSupportUserTest extends WP_UnitTestCase {
 
 		$this->assertSame( [ 'admin', 'other-admin' ], $this->stored_super_admin_logins( $network_id ), 'The revocation reads the stored lists and keeps the concurrent change.' );
 		$this->assertNotContains( 'vip_fresh_revoke', get_super_admins() );
+	}
+
+	public function test__remove__preserves_the_network_admin_grant_whatever_the_email_case(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		$support_id = User::add( [
+			'user_email' => 'mixed-case@automattic.com',
+			'user_login' => 'vip_mixed_case',
+			'user_pass'  => 'password',
+		] );
+		$this->assertIsInt( $support_id );
+
+		// WordPress compared the addresses case-insensitively until 6.9; the stored address may
+		// be cased differently from the Support user's.
+		$mixed_case_email = static function () {
+			return 'Mixed-Case@Automattic.com';
+		};
+		add_filter( 'pre_site_option_admin_email', $mixed_case_email );
+
+		try {
+			$removed = User::remove( $support_id, 'id' );
+		} finally {
+			remove_filter( 'pre_site_option_admin_email', $mixed_case_email );
+		}
+
+		$this->assertWPError( $removed, 'The protected grant is not revoked.' );
+		$this->assertSame( 'support-super-admin-revoke-failed', $removed->get_error_code() );
+		$this->assertContains( 'vip_mixed_case', $this->stored_super_admin_logins( get_current_network_id() ) );
+		$this->assertNotFalse( get_userdata( $support_id ), 'The account is kept when its revocation is refused.' );
+	}
+
+	public function reported_change_provider(): array {
+		return [
+			'a grant is made once the other hold ends' => [ true ],
+			'a revocation is made once the other hold ends' => [ false ],
+		];
+	}
+
+	/**
+	 * WordPress reports a grant or revocation whether or not its write went ahead, so one dropped
+	 * beside another hold is made from the stored list once that hold has ended.
+	 *
+	 * @dataProvider reported_change_provider
+	 */
+	public function test_a_reported_change_dropped_beside_another_hold_is_made_once_that_hold_ends( bool $grant ): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$network_id   = get_current_network_id();
+		$granted_user = $this->factory()->user->create_and_get(
+			[
+				'role'       => '',
+				'user_email' => 'retried-grant@example.test',
+			]
+		);
+		$revoked_user = $this->factory()->user->create_and_get(
+			[
+				'role'       => '',
+				'user_email' => 'retried-revocation@example.test',
+			]
+		);
+		$this->assertTrue( grant_super_admin( $revoked_user->ID ) );
+
+		$other_request = new \wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock_name     = ( new \ReflectionMethod( User::class, 'super_admin_lock_name' ) )->invoke( null, $network_id );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Hold the lock from a session that is not this one.
+		$this->assertSame( '1', (string) $other_request->get_var( $other_request->prepare( 'SELECT GET_LOCK(%s, 0)', $lock_name ) ) );
+
+		$failures = [];
+		$capture  = function ( $reported_network_id, $login, $granted, $error ) use ( &$failures ) {
+			$failures[] = [ $login, $granted, $error ];
+		};
+		add_action( 'vip_support_super_admin_write_failed', $capture, 10, 4 );
+
+		// The other hold ends once WordPress has been told whether its write went ahead, which is
+		// after the write was dropped and before the change is announced.
+		$release_once = function ( $value ) use ( $other_request, $lock_name, &$release_once ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Release the lock held on behalf of the other request.
+			$other_request->query( $other_request->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+			remove_filter( 'pre_update_site_option_site_admins', $release_once, PHP_INT_MAX );
+
+			return $value;
+		};
+		add_filter( 'pre_update_site_option_site_admins', $release_once, PHP_INT_MAX );
+
+		try {
+			if ( $grant ) {
+				$this->assertTrue( grant_super_admin( $granted_user->ID ), 'WordPress reports the grant regardless.' );
+			} else {
+				$this->assertTrue( revoke_super_admin( $revoked_user->ID ), 'WordPress reports the revocation regardless.' );
+			}
+		} finally {
+			remove_filter( 'pre_update_site_option_site_admins', $release_once, PHP_INT_MAX );
+			remove_action( 'vip_support_super_admin_write_failed', $capture );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Release any lock still held on behalf of the other request.
+			$other_request->query( $other_request->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+			$other_request->close();
+		}
+
+		if ( $grant ) {
+			$expected = [ 'admin', $revoked_user->user_login, $granted_user->user_login ];
+		} else {
+			$expected = [ 'admin' ];
+		}
+
+		$this->assertSame( $expected, $this->stored_super_admin_logins( $network_id ), 'The dropped change is stored once the other hold has ended.' );
+		$this->assertSame( array(), $failures, 'A change that is stored needs no failure report.' );
+	}
+
+	public function test_a_retried_change_is_built_from_rows_read_under_the_lock(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		global $wpdb;
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$network_id   = get_current_network_id();
+		$granted_user = $this->factory()->user->create_and_get(
+			[
+				'role'       => '',
+				'user_email' => 'concurrent-grant@example.test',
+			]
+		);
+
+		$other_request = new \wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock_name     = ( new \ReflectionMethod( User::class, 'super_admin_lock_name' ) )->invoke( null, $network_id );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Hold the lock from a session that is not this one.
+		$this->assertSame( '1', (string) $other_request->get_var( $other_request->prepare( 'SELECT GET_LOCK(%s, 0)', $lock_name ) ) );
+
+		$failures = [];
+		$capture  = function ( $reported_network_id, $login, $granted, $error ) use ( &$failures ) {
+			$failures[] = [ $login, $granted, $error ];
+		};
+		add_action( 'vip_support_super_admin_write_failed', $capture, 10, 4 );
+
+		// The first lock attempt belongs to the write that is dropped. Before the second, the retry's,
+		// the other request still holding the lock adds an administrator of its own and ends.
+		$lock_attempts = 0;
+		$concurrent    = function ( $query ) use ( $other_request, $lock_name, $network_id, $wpdb, &$lock_attempts, &$concurrent ) {
+			if ( ! str_contains( $query, 'GET_LOCK(' ) ) {
+				return $query;
+			}
+
+			++$lock_attempts;
+			if ( 2 !== $lock_attempts ) {
+				return $query;
+			}
+
+			remove_filter( 'query', $concurrent );
+
+			// The suite's transaction hides this connection's rows from other sessions, so the change
+			// the other request makes while holding the lock is written on this connection instead.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Stand in for the other request's write.
+			$wpdb->update(
+				$wpdb->sitemeta,
+				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Match the stored option format.
+				[ 'meta_value' => maybe_serialize( [ 'admin', 'unrelated-admin' ] ) ],
+				[
+					'site_id'  => $network_id,
+					'meta_key' => 'site_admins',
+				]
+			);
+			$other_request->query( $other_request->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+
+			return $query;
+		};
+		add_filter( 'query', $concurrent );
+
+		try {
+			$this->assertTrue( grant_super_admin( $granted_user->ID ) );
+		} finally {
+			remove_filter( 'query', $concurrent );
+			remove_action( 'vip_support_super_admin_write_failed', $capture );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Release any lock still held on behalf of the other request.
+			$other_request->query( $other_request->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+			$other_request->close();
+		}
+
+		$this->assertSame( [ 'admin', 'unrelated-admin', $granted_user->user_login ], $this->stored_super_admin_logins( $network_id ), 'The retry starts from the list as it is stored under the lock, not from an earlier read.' );
+		$this->assertSame( array(), $failures );
+	}
+
+	public function test_a_reported_change_that_cannot_be_made_is_surfaced(): void {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Only valid for multisite' );
+		}
+
+		update_site_option( 'site_admins', [ 'admin' ] );
+		$network_id   = get_current_network_id();
+		$revoked_user = $this->factory()->user->create_and_get(
+			[
+				'role'       => '',
+				'user_email' => 'unconfirmed-revocation@example.test',
+			]
+		);
+		$this->assertTrue( grant_super_admin( $revoked_user->ID ) );
+
+		$other_request = new \wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock_name     = ( new \ReflectionMethod( User::class, 'super_admin_lock_name' ) )->invoke( null, $network_id );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Hold the lock from a session that is not this one.
+		$this->assertSame( '1', (string) $other_request->get_var( $other_request->prepare( 'SELECT GET_LOCK(%s, 0)', $lock_name ) ) );
+
+		$failures = [];
+		$capture  = function ( $reported_network_id, $login, $granted, $error ) use ( &$failures ) {
+			$failures[] = [ $reported_network_id, $login, $granted, $error ];
+		};
+		add_action( 'vip_support_super_admin_write_failed', $capture, 10, 4 );
+
+		try {
+			$this->assertTrue( revoke_super_admin( $revoked_user->ID ), 'WordPress reports the revocation without checking its write.' );
+
+			$this->assertSame( [ 'admin', $revoked_user->user_login ], $this->stored_super_admin_logins( $network_id ), 'The revocation is not stored while the other request holds the lock.' );
+			$this->assertCount( 1, $failures, 'A reported change that is not stored is surfaced.' );
+
+			list( $reported_network_id, $login, $granted, $error ) = $failures[0];
+			$this->assertSame( $network_id, $reported_network_id );
+			$this->assertSame( $revoked_user->user_login, $login );
+			$this->assertFalse( $granted );
+			$this->assertWPError( $error );
+			$this->assertSame( 'support-super-admin-write-unconfirmed', $error->get_error_code() );
+		} finally {
+			remove_action( 'vip_support_super_admin_write_failed', $capture );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Release the lock held on behalf of the other request.
+			$other_request->query( $other_request->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+			$other_request->close();
+		}
+
+		$this->assertTrue( revoke_super_admin( $revoked_user->ID ), 'A later attempt succeeds once the lock is free.' );
+		$this->assertSame( [ 'admin' ], $this->stored_super_admin_logins( $network_id ) );
 	}
 }
