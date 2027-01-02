@@ -16,7 +16,7 @@ class VIP_Test_Listener implements TestListener {
 
 	/** Request-scoped state that production discards with the request, while the suite shares one process. */
 	private const REQUEST_STATE = [
-		User::class => [ 'validated_super_admin_rows', 'failed_super_admin_reads', 'seen_super_admin_logins', 'requested_super_admin_grants', 'held_super_admin_write_locks' ],
+		User::class => [ 'validated_super_admin_rows', 'failed_super_admin_reads', 'seen_super_admin_logins', 'requested_super_admin_grants', 'requested_super_admin_revocations', 'held_super_admin_write_locks' ],
 	];
 
 	public function startTestSuite( TestSuite $suite ): void {
