@@ -16,4 +16,7 @@
 			<directory prefix="test-" suffix=".php">./tests/</directory>
 		</testsuite>
 	</testsuites>
+	<listeners>
+		<listener class="VIP_Test_Listener"/>
+	</listeners>
 </phpunit>

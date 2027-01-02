@@ -130,6 +130,53 @@ class User {
 	 */
 	protected $registering_a11n;
 
+	/** @var array<int, true> Rejected role assignments awaiting a possible user_register action. */
+	private array $pending_support_registrations = [];
+
+	/**
+	 * Stored administrator rows per network, as last read from the primary in this request.
+	 *
+	 * Checks reuse them instead of querying again. Every write clears them, and mutation
+	 * and revocation confirmation reads bypass them.
+	 *
+	 * @var array<int, array>
+	 */
+	private static array $validated_super_admin_rows = [];
+
+	/** @var array<int, true> Networks whose administrator lists could not be read in this request. */
+	private static array $failed_super_admin_reads = [];
+
+	/** @var array<int, string[]> Logins seen in stored administrator lists in this request. */
+	private static array $seen_super_admin_logins = [];
+
+	/**
+	 * Logins WordPress was asked to grant in this request, until the grant is stored.
+	 *
+	 * A requested grant also exempts the login from the stale-copy check, until it is stored.
+	 *
+	 * @var array<int, string[]>
+	 */
+	private static array $requested_super_admin_grants = [];
+
+	/** @var array<int, string[]> Logins WordPress was asked to revoke in this request, until the revocation is stored. */
+	private static array $requested_super_admin_revocations = [];
+
+	/**
+	 * Networks whose revocation lock this request holds across a whole-list write, keyed by network ID.
+	 *
+	 * @var array<int, string> Network ID to the lock name this request must release.
+	 */
+	private static array $held_super_admin_write_locks = [];
+
+	/** Seconds a whole-list write waits for a Support revocation that holds the lock in another request. */
+	private const SUPER_ADMIN_WRITE_LOCK_TIMEOUT = 1;
+
+	/** User meta set while a Support removal is deleting the account whose network grant it confirmed revoked. */
+	private const SUPER_ADMIN_REMOVAL_META_KEY = '_vip_support_removal_pending';
+
+	/** User meta holding the super-admin change WordPress reported without storing, for the next admin notice. */
+	private const SUPER_ADMIN_WRITE_FAILED_META_KEY = '_vip_support_super_admin_write_failed';
+
 	/**
 	 * Initiate an instance of this class if one doesn't
 	 * exist already. Return the User instance.
@@ -153,6 +200,21 @@ class User {
 	 * and sets some properties.
 	 */
 	public function __construct() {
+		if ( is_multisite() ) {
+			add_filter( 'pre_site_option_site_admins', [ $this, 'filter_primary_super_admins' ], 10, 4 );
+			add_filter( 'site_option_site_admins', [ $this, 'filter_super_admins_without_default' ], PHP_INT_MIN, 3 );
+			add_filter( 'pre_update_site_option_site_admins', [ $this, 'guard_super_admin_update' ], PHP_INT_MAX, 4 );
+			add_action( 'grant_super_admin', [ $this, 'action_grant_super_admin' ] );
+			add_action( 'granted_super_admin', [ $this, 'action_granted_super_admin' ] );
+			add_action( 'revoke_super_admin', [ $this, 'action_revoke_super_admin' ] );
+			add_action( 'revoked_super_admin', [ $this, 'action_revoked_super_admin' ] );
+			add_action( 'revoked_super_admin', [ $this, 'action_revoked_super_admin_confirmed' ] );
+			add_action( 'add_site_option_site_admins', [ $this, 'action_site_admins_added' ], 10, 3 );
+			add_action( 'update_site_option_site_admins', [ $this, 'action_site_admins_updated' ], 10, 4 );
+			add_action( 'delete_site_option_site_admins', [ $this, 'action_site_admins_deleted' ], 10, 2 );
+			add_action( 'shutdown', [ static::class, 'release_super_admin_write_locks' ] );
+		}
+
 		add_action( 'admin_notices', array( $this, 'action_admin_notices' ) );
 		add_action( 'set_user_role', array( $this, 'action_set_user_role' ), 10, 3 );
 		add_action( 'user_register', array( $this, 'action_user_register' ) );
@@ -290,6 +352,12 @@ class User {
 		$message_html = false;
 		$screen       = get_current_screen();
 
+		// A super admin change WordPress reported, but which is not stored
+		$write_failure = $this->pop_super_admin_write_failure();
+		if ( '' !== $write_failure ) {
+			$error_html = $write_failure . $error_html;
+		}
+
 		// Messages on the users list screen
 		if ( in_array( $screen->base, array( 'users', 'user-edit', 'profile' ) ) ) {
 
@@ -365,6 +433,31 @@ class User {
 	}
 
 	/**
+	 * The unconfirmed super admin change recorded for the current administrator, if there is one.
+	 *
+	 * WordPress has already reported the change to whoever asked for it, so the failure is shown
+	 * once, on the next admin screen that administrator opens, and then forgotten.
+	 */
+	private function pop_super_admin_write_failure(): string {
+		$admin_id = get_current_user_id();
+		$failure  = $admin_id ? get_user_meta( $admin_id, self::SUPER_ADMIN_WRITE_FAILED_META_KEY, true ) : '';
+
+		if ( ! is_array( $failure ) || ! isset( $failure['login'], $failure['granted'] ) ) {
+			return '';
+		}
+
+		delete_user_meta( $admin_id, self::SUPER_ADMIN_WRITE_FAILED_META_KEY );
+
+		if ( $failure['granted'] ) {
+			// translators: 1 - user login
+			return sprintf( __( '<strong>Error:</strong> WordPress reported that %s was made a super admin, but the change could not be saved. Check the list and try again.', 'vip-support' ), '<strong>' . esc_html( $failure['login'] ) . '</strong>' );
+		}
+
+		// translators: 1 - user login
+		return sprintf( __( '<strong>Error:</strong> WordPress reported that the super admin role was removed from %s, but the change could not be saved. Check the list and try again.', 'vip-support' ), '<strong>' . esc_html( $failure['login'] ) . '</strong>' );
+	}
+
+	/**
 	 * Hooks the set_user_role action to check if we're setting the user to the
 	 * VIP Support role. If we are setting to the VIP Support role, various checks
 	 * are run, and the transition may be reverted.
@@ -389,16 +482,28 @@ class User {
 			// @FIXME This could be expressed more simply, probably :|
 			if ( ! is_array( $old_roles ) || ! isset( $old_roles[0] ) ) {
 				if ( self::is_a8c_email( $user->user_email ) ) {
-					$revert_role_to = Role::VIP_SUPPORT_INACTIVE_ROLE;
+					// Core sets the role before user_register. Only that hook can confirm this is a new account.
+					$this->pending_support_registrations[ $user_id ] = true;
+					$revert_role_to                                  = '';
 				} else {
 					$revert_role_to = 'subscriber';
 				}
 			} else {
 				$revert_role_to = $old_roles[0];
 			}
-			$this->demote_user_from_vip_support_to( $user->ID, $revert_role_to );
+			if ( in_array( Role::VIP_SUPPORT_ROLE, (array) $old_roles, true ) || in_array( Role::VIP_SUPPORT_INACTIVE_ROLE, (array) $old_roles, true ) ) {
+				$revoked = $this->demote_user_from_vip_support_to( $user->ID, $revert_role_to );
+				if ( is_wp_error( $revoked ) ) {
+					$this->reverting_role = false;
+					return;
+				}
+			} else {
+				$user->set_role( $revert_role_to );
+			}
 			if ( self::is_a8c_email( $user->user_email ) && ! $this->user_has_verified_email( $user_id ) ) {
 				$this->message_replace = self::MSG_BLOCK_UPGRADE_VERIFY_EMAIL;
+				// The role hook cannot tell whether user_register will follow for a new account,
+				// so send here and let action_user_register() skip the second copy for those.
 				$this->send_verification_email( $user_id );
 			} else {
 				$this->message_replace = self::MSG_BLOCK_UPGRADE_NON_A11N;
@@ -524,13 +629,23 @@ class User {
 	 * @param int $user_id The ID of the user which has been registered.
 	 */
 	public function action_user_register( $user_id ) {
-		$user = new WP_User( $user_id );
-		if ( self::is_a8c_email( $user->user_email ) && self::user_has_vip_support_role( $user->ID ) ) {
-			$this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
-			$this->registering_a11n = true;
+		$user                 = new WP_User( $user_id );
+		$pending_registration = isset( $this->pending_support_registrations[ $user_id ] );
+		unset( $this->pending_support_registrations[ $user_id ] );
+
+		// phpcs:ignore Squiz.Classes.SelfMemberReference.NotUsed -- Keep registration checks bound to this class, not subclass overrides.
+		if ( User::is_a8c_email( $user->user_email ) && ( $pending_registration || User::user_has_vip_support_role( $user->ID ) ) ) {
+			$revoked = $this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
 			// @TODO Abstract this into an UNVERIFY method
 			$this->mark_user_email_unverified( $user_id );
-			$this->send_verification_email( $user_id );
+			if ( is_wp_error( $revoked ) ) {
+				return;
+			}
+			$this->registering_a11n = true;
+			if ( ! $pending_registration ) {
+				// Rejected assignments already sent their verification email from action_set_user_role().
+				$this->send_verification_email( $user_id );
+			}
 		} elseif ( self::MSG_BLOCK_UPGRADE_NON_A11N == $this->message_replace ) {
 				$this->message_replace = self::MSG_BLOCK_NEW_NON_VIP_USER;
 		}
@@ -546,10 +661,13 @@ class User {
 		$user           = new WP_User( $user_id );
 		$verified_email = get_user_meta( $user_id, self::META_EMAIL_VERIFIED, true );
 		if ( $user->user_email !== $verified_email && self::user_has_vip_support_role( $user_id ) ) {
-			$this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
-			$this->message_replace = self::MSG_DOWNGRADE_VIP_USER;
+			$revoked = $this->demote_user_from_vip_support_to( $user->ID, Role::VIP_SUPPORT_INACTIVE_ROLE );
 			delete_user_meta( $user_id, self::META_EMAIL_VERIFIED );
 			delete_user_meta( $user_id, self::META_VERIFICATION_DATA );
+			if ( is_wp_error( $revoked ) ) {
+				return;
+			}
+			$this->message_replace = self::MSG_DOWNGRADE_VIP_USER;
 			if ( self::user_has_vip_support_role( $user_id ) || self::user_has_vip_support_role( $user_id, false ) ) {
 				$this->send_verification_email( $user_id );
 			}
@@ -654,23 +772,31 @@ class User {
 		if ( ! is_multisite() ) {
 			return;
 		}
-		// If the user:
-		// * Is an inactive support user
-		// * Is a super admin
-		// …revoke their powers
-		if ( self::user_has_vip_support_role( $user->ID, false ) && is_super_admin( $user->ID ) ) {
-			revoke_super_admin( $user->ID );
+
+		// phpcs:disable Squiz.Classes.SelfMemberReference.NotUsed -- Use explicit class references for SonarCloud without switching to late static dispatch.
+		// Retry network revocation for inactive Support users even if lockout masks their privileges.
+		if ( User::user_has_vip_support_role( $user->ID, false ) ) {
+			$revoked = self::revoke_support_super_admin_and_log_failure( $user );
+			if ( ! is_wp_error( $revoked )
+				&& User::is_a8c_email( $user->user_email )
+				&& $this->is_allowed_email( $user->user_email )
+				&& ! $this->user_has_verified_email( $user->ID )
+				&& ! get_user_meta( $user->ID, self::META_VERIFICATION_DATA, true )
+			) {
+				$this->send_verification_email( $user->ID );
+			}
 			return;
 		}
 		if ( ! $this->is_allowed_email( $user->user_email ) ) {
 			// This site limits which support users it allows, and this one is not listed. Roles are
 			// per site, so look for support users across the network: they may log in through a
 			// subsite where they do not have the role.
-			if ( is_super_admin( $user->ID ) && ( self::has_vip_support_meta( $user->ID ) || self::has_vip_support_role_on_any_site( $user->ID ) ) ) {
-				revoke_super_admin( $user->ID );
+			if ( User::has_vip_support_meta( $user->ID ) || User::has_vip_support_role_on_any_site( $user->ID ) ) {
+				self::revoke_support_super_admin_and_log_failure( $user );
 			}
 			return;
 		}
+		// phpcs:enable Squiz.Classes.SelfMemberReference.NotUsed
 		if ( self::user_has_vip_support_role( $user->ID ) && $this->user_has_verified_email( $user->ID ) && ! is_super_admin( $user->ID ) ) {
 			// This user is VIP Support, verified, let's give them
 			// great power and responsibility
@@ -692,8 +818,9 @@ class User {
 	protected function send_verification_email( $user_id ) {
 		// @FIXME: Should the verification code expire?
 
-
+		$previous_data     = get_user_meta( $user_id, self::META_VERIFICATION_DATA, true );
 		$verification_code = $this->get_user_email_verification_code( $user_id );
+		$pending_data      = get_user_meta( $user_id, self::META_VERIFICATION_DATA, true );
 
 		$user = new WP_User( $user_id );
 		$hash = $this->create_check_hash( $user_id, $verification_code, $user->user_email );
@@ -720,7 +847,11 @@ class User {
 		$subject = sprintf( __( 'Email verification for %s', 'vip-support' ), get_bloginfo( 'name' ) );
 
 		// phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.wp_mail_wp_mail
-		wp_mail( $user->user_email, $subject, $message );
+		$sent = wp_mail( $user->user_email, $subject, $message );
+		if ( ! $sent && $pending_data && $pending_data !== $previous_data ) {
+			// Allow another attempt without invalidating a previously issued link on a failed resend.
+			delete_user_meta( $user_id, self::META_VERIFICATION_DATA, $pending_data );
+		}
 	}
 
 	/**
@@ -861,9 +992,25 @@ class User {
 	protected static function has_vip_support_role_on_any_site( $user_id ) {
 		global $wpdb;
 
+		$candidates  = [];
+		$key_pattern = '/^' . preg_quote( $wpdb->base_prefix, '/' ) . '(?:[0-9]+_)?capabilities$/D';
+		foreach ( get_user_meta( $user_id ) as $key => $values ) {
+			if ( ! preg_match( $key_pattern, $key ) ) {
+				continue;
+			}
+
+			$caps = maybe_unserialize( $values[0] ?? '' );
+			if ( is_array( $caps ) && ( ! empty( $caps[ Role::VIP_SUPPORT_ROLE ] ) || ! empty( $caps[ Role::VIP_SUPPORT_INACTIVE_ROLE ] ) ) ) {
+				$candidates[ $key ] = true;
+			}
+		}
+
+		if ( ! $candidates ) {
+			return false;
+		}
+
 		foreach ( array_keys( get_blogs_of_user( $user_id, true ) ) as $site_id ) {
-			$caps = get_user_meta( $user_id, $wpdb->get_blog_prefix( $site_id ) . 'capabilities', true );
-			if ( ! empty( $caps[ Role::VIP_SUPPORT_ROLE ] ) || ! empty( $caps[ Role::VIP_SUPPORT_INACTIVE_ROLE ] ) ) {
+			if ( isset( $candidates[ $wpdb->get_blog_prefix( $site_id ) . 'capabilities' ] ) ) {
 				return true;
 			}
 		}
@@ -979,18 +1126,782 @@ class User {
 	}
 
 	/**
-	 * Demote a user to a
+	 * Demote a VIP Support user, including their network privileges.
 	 *
-	 * @param $user_id
-	 * @param $revert_role_to
+	 * @param int    $user_id        User ID.
+	 * @param string $revert_role_to Site role to restore.
+	 * @return true|WP_Error Whether network revocation was confirmed.
 	 */
 	protected function demote_user_from_vip_support_to( $user_id, $revert_role_to ) {
-		$user = new WP_User( $user_id );
+		$user    = new WP_User( $user_id );
+		$revoked = self::revoke_support_super_admin_and_log_failure( $user );
+
+		// Deactivate the site role even if network revocation needs another attempt.
 		$user->set_role( $revert_role_to );
-		if ( is_multisite() ) {
-			require_once ABSPATH . '/wp-admin/includes/ms.php';
-			revoke_super_admin( $user_id );
+
+		return $revoked;
+	}
+
+	/**
+	 * Surface revocation failures from WordPress callbacks that cannot return an error.
+	 *
+	 * @param WP_User $user VIP Support user.
+	 * @return true|WP_Error Whether network revocation was confirmed.
+	 */
+	private static function revoke_support_super_admin_and_log_failure( WP_User $user ) {
+		$revoked = self::revoke_support_super_admin( $user );
+		if ( is_wp_error( $revoked ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Surface failed network revocation from WordPress action callbacks.
+			error_log( sprintf( 'VIP Support user %d: %s', $user->ID, $revoked->get_error_message() ) );
 		}
+
+		return $revoked;
+	}
+
+	/**
+	 * Remove only this user's login from the stored network super-admin list.
+	 *
+	 * Lockout masks reads and rejects ordinary whole-list writes. Keep those
+	 * protections in place and condition the removal on the exact stored value.
+	 *
+	 * @param WP_User $user VIP Support user or target of a rejected Support role change.
+	 * @return true|WP_Error Whether network revocation was confirmed.
+	 */
+	private static function revoke_support_super_admin( WP_User $user ) {
+		if ( ! is_multisite() ) {
+			return true;
+		}
+
+		global $super_admins;
+
+		if ( ! $user->exists() ) {
+			$reason = 'The user does not exist.';
+		} elseif ( isset( $super_admins ) && in_array( $user->user_login, (array) $super_admins, true ) ) {
+			$reason = 'The network grant is configured through the super-admin override.';
+		} else {
+			return self::revoke_stored_super_admin( $user, get_current_network_id() );
+		}
+
+		return self::revocation_error( $reason );
+	}
+
+	private static function revocation_error( string $reason ): WP_Error {
+		return new WP_Error( 'support-super-admin-revoke-failed', 'Could not confirm VIP Support super-admin revocation: ' . $reason );
+	}
+
+	/**
+	 * Remove the login from all stored network admin lists.
+	 *
+	 * @param WP_User $user VIP Support user.
+	 * @param int     $network_id Current network ID.
+	 * @return true|WP_Error Whether revocation was confirmed.
+	 */
+	private static function revoke_stored_super_admin( WP_User $user, int $network_id ) {
+		global $wpdb;
+
+		$lock_name = self::super_admin_lock_name( $network_id );
+		// The zero-row aggregate routes through the sitemeta writer even when the option is absent.
+		// Reject re-entry: MySQL otherwise allows the session to acquire the same lock again.
+		$locked = self::read_revocation_lock( $wpdb->prepare(
+			"SELECT IF(IS_USED_LOCK(%s) = CONNECTION_ID(), 0, GET_LOCK(%s, 0)), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+			$lock_name,
+			$lock_name
+		) );
+		if ( '1' !== (string) $locked ) {
+			return self::revocation_error( 'Could not acquire the network administrator revocation lock.' );
+		}
+
+		try {
+			$result = self::revoke_locked_super_admin( $user, $network_id, $lock_name );
+		} finally {
+			self::read_revocation_lock( $wpdb->prepare(
+				"SELECT RELEASE_LOCK(%s), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+				$lock_name
+			) );
+			// The writes above bypass the option actions, and may have been partial.
+			self::clear_validated_super_admin_rows( $network_id );
+		}
+
+		if ( true === $result ) {
+			do_action( 'revoked_super_admin', $user->ID );
+		} elseif ( false === $result ) {
+			// Confirmed absent without a change, so no action fired: an earlier grant still must not
+			// authorize a stale copy to restore the login whose account is about to be deleted.
+			self::forget_super_admin_grants( [ $user->user_login ], $network_id );
+		}
+
+		return is_wp_error( $result ) ? $result : true;
+	}
+
+	/**
+	 * Revoke and verify the stored privilege while holding the network lock.
+	 *
+	 * @return bool|WP_Error Whether this attempt changed the lists, or a revocation error.
+	 */
+	private static function revoke_locked_super_admin( WP_User $user, int $network_id, string $lock_name ) {
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			return $rows;
+		}
+
+		// WordPress defaults to the login 'admin' when the option does not exist.
+		if ( ! $rows && 'admin' === $user->user_login ) {
+			return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
+		}
+
+		$changed = false;
+		foreach ( $rows as $row ) {
+			$remaining = array_filter( $row->admins, static function ( $login ) use ( $user ) {
+				return $login !== $user->user_login;
+			} );
+			if ( $remaining === $row->admins ) {
+				continue;
+			}
+
+			if ( ! $changed ) {
+				// WordPress protected this grant until 6.9, comparing the addresses case-insensitively.
+				if ( 0 === strcasecmp( (string) $user->user_email, (string) get_site_option( 'admin_email' ) ) ) {
+					return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
+				}
+				do_action( 'revoke_super_admin', $user->ID );
+			}
+
+			$result = self::write_super_admin_revocation( $row, $remaining, $lock_name );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+			$changed = true;
+		}
+
+		$confirmed_rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $confirmed_rows ) ) {
+			return $confirmed_rows;
+		}
+
+		foreach ( $confirmed_rows as $row ) {
+			if ( in_array( $user->user_login, $row->admins, true ) ) {
+				return self::revocation_error( 'A stored network administrator list still contains the login.' );
+			}
+		}
+		if ( ! $confirmed_rows && 'admin' === $user->user_login ) {
+			return self::revocation_error( 'The network administrator grant is protected by WordPress.' );
+		}
+
+		if ( ! self::owns_super_admin_revocation_lock( $lock_name ) ) {
+			return self::revocation_error( 'Lost the network administrator revocation lock before confirming the stored lists.' );
+		}
+
+		// A retry cannot distinguish an earlier unconfirmed write from a grant already absent.
+		return $changed;
+	}
+
+	/** Name of the writer-session lock that serializes every change to a network's administrator list. */
+	private static function super_admin_lock_name( int $network_id ): string {
+		global $wpdb;
+
+		return hash( 'sha256', DB_NAME . ':' . $wpdb->sitemeta . ':' . $network_id . ':site_admins' );
+	}
+
+	private static function owns_super_admin_revocation_lock( string $lock_name ): bool {
+		global $wpdb;
+
+		$owned = self::read_revocation_lock( $wpdb->prepare(
+			"SELECT IS_USED_LOCK(%s) = CONNECTION_ID(), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+			$lock_name
+		) );
+		return '1' === (string) $owned;
+	}
+
+	private static function read_revocation_lock( string $query ) {
+		global $wpdb;
+
+		return self::with_primary_reads( static function () use ( $wpdb, $query ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- Callers prepare the writer-session query.
+			return $wpdb->get_var( $query );
+		} );
+	}
+
+	/** Scope HyperDB writer routing to the query, not the surrounding request or hooks. */
+	private static function with_primary_reads( callable $read ) {
+		global $wpdb;
+
+		$can_scope_primary_reads = method_exists( $wpdb, 'send_reads_to_masters' ) && property_exists( $wpdb, 'srtm' );
+		if ( $can_scope_primary_reads ) {
+			$previous_routing = $wpdb->srtm;
+			$wpdb->send_reads_to_masters();
+		}
+
+		try {
+			return $read();
+		} finally {
+			if ( $can_scope_primary_reads ) {
+				$wpdb->srtm = $previous_routing;
+			}
+		}
+	}
+
+	/**
+	 * Use the primary for privilege checks, even if a replica or object cache is stale.
+	 * The later lockout filter can still replace the result.
+	 */
+	public function filter_primary_super_admins( $pre, $option, $network_id, $default ) {
+		if ( false !== $pre ) {
+			return $pre;
+		}
+
+		$rows = self::get_validated_super_admin_rows( (int) $network_id );
+		if ( is_wp_error( $rows ) ) {
+			return [];
+		}
+
+		if ( $rows ) {
+			return apply_filters( 'site_option_site_admins', $rows[0]->admins, $option, $network_id );
+		}
+
+		return apply_filters( 'default_site_option_site_admins', $default, $option, $network_id );
+	}
+
+	/**
+	 * WordPress treats a false pre-filter result as a request to continue lookup.
+	 * Core may populate its option cache on that path, but a stale positive value
+	 * must not become the returned administrator list.
+	 */
+	public function filter_super_admins_without_default( $value, $option, $network_id ) {
+		if ( doing_filter( 'pre_site_option_site_admins' ) ) {
+			return $value;
+		}
+
+		$rows = self::get_validated_super_admin_rows( (int) $network_id );
+		if ( is_wp_error( $rows ) ) {
+			return [];
+		}
+
+		return $rows[0]->admins ?? false;
+	}
+
+	/**
+	 * Returns the administrator rows validated for this request, reading the primary only once per network.
+	 *
+	 * Any write to the lists clears them, so the next check reads again. Mutation and
+	 * revocation confirmation reads call read_stored_super_admin_rows() directly instead.
+	 *
+	 * @param int $network_id Network ID.
+	 * @return array|WP_Error Stored rows, or a read error.
+	 */
+	private static function get_validated_super_admin_rows( int $network_id ) {
+		if ( ! array_key_exists( $network_id, self::$validated_super_admin_rows ) ) {
+			$rows = self::read_stored_super_admin_rows( $network_id );
+			if ( is_wp_error( $rows ) ) {
+				self::$failed_super_admin_reads[ $network_id ] = true;
+				return $rows;
+			}
+
+			self::$validated_super_admin_rows[ $network_id ] = $rows;
+		}
+
+		return self::$validated_super_admin_rows[ $network_id ];
+	}
+
+	private static function clear_validated_super_admin_rows( int $network_id ): void {
+		unset( self::$validated_super_admin_rows[ $network_id ] );
+	}
+
+	/**
+	 * Validate a whole-list write against the primary while holding the network revocation lock,
+	 * until WordPress has persisted the list or decided not to.
+	 *
+	 * A Support removal confirms its revocation under the same lock, so none can complete in
+	 * between this validation and the write that would restore the removed login: a removal in
+	 * this request is refused, and one in another request fails closed and keeps the account for a
+	 * later attempt. A removal holding the lock in another request makes this write wait briefly,
+	 * then drop its change rather than race it.
+	 *
+	 * A grant or revocation WordPress was asked to make in this request changes only the logins
+	 * it names, applied here to the stored list; the copy WordPress built is dropped.
+	 */
+	public function guard_super_admin_update( $value, $old_value, $option, $network_id ) {
+		$network_id = (int) $network_id;
+		if ( isset( self::$failed_super_admin_reads[ $network_id ] ) ) {
+			return $old_value;
+		}
+
+		if ( ! self::hold_super_admin_write_lock( $network_id ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Surface an administrator change that was not written.
+			error_log( 'VIP Support: dropped a network administrator list change because a Support revocation is in progress.' );
+			return $old_value;
+		}
+
+		// Mutations compare against the primary, never against the request's validated list.
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			self::$failed_super_admin_reads[ $network_id ] = true;
+			self::release_super_admin_write_lock( $network_id );
+			return $old_value;
+		}
+
+		self::$validated_super_admin_rows[ $network_id ] = $rows;
+
+		$guarded = $value;
+		if ( is_array( $value ) ) {
+			$guarded = self::without_restored_logins( $value, $network_id, $rows );
+			$guarded = self::with_requested_changes( $guarded, $network_id, $rows );
+		}
+
+		// WordPress fires no post-write action for a write that changes nothing, so end the hold here.
+		// Returning the old value makes WordPress skip the write as well: its own comparison would
+		// otherwise issue an unlocked update from this request's stale copy of the list.
+		if ( self::whole_list_write_changes_nothing( $guarded, $old_value, $rows ) ) {
+			self::release_super_admin_write_lock( $network_id );
+			return $old_value;
+		}
+
+		return $guarded;
+	}
+
+	/**
+	 * Whether WordPress's write would change no stored row, which it reports as a failure that
+	 * fires no post-write action: the value is unchanged, the update matches no row, or it would
+	 * rewrite the row byte-identically.
+	 */
+	private static function whole_list_write_changes_nothing( $value, $old_value, array $rows ): bool {
+		if ( $value === $old_value || maybe_serialize( $value ) === maybe_serialize( $old_value ) ) {
+			return true;
+		}
+
+		if ( ! $rows ) {
+			// WordPress inserts a row when the old value is false; otherwise its update matches nothing.
+			return false !== $old_value;
+		}
+
+		$serialized = maybe_serialize( sanitize_option( 'site_admins', $value ) );
+		foreach ( $rows as $row ) {
+			if ( $row->meta_value !== $serialized ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Hold the network revocation lock across the whole-list write that follows.
+	 *
+	 * A lock this session already owns, from the revocation running it or from an earlier write
+	 * whose end WordPress did not report, is reused without acquiring it again.
+	 *
+	 * @return bool Whether this session holds the lock for the write.
+	 */
+	private static function hold_super_admin_write_lock( int $network_id ): bool {
+		global $wpdb;
+
+		if ( isset( self::$held_super_admin_write_locks[ $network_id ] ) ) {
+			return true;
+		}
+
+		$lock_name = self::super_admin_lock_name( $network_id );
+		$state     = self::read_revocation_lock( $wpdb->prepare(
+			"SELECT IF( IS_USED_LOCK(%s) = CONNECTION_ID(), 2, GET_LOCK(%s, %d) ), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+			$lock_name,
+			$lock_name,
+			self::SUPER_ADMIN_WRITE_LOCK_TIMEOUT
+		) );
+
+		if ( '2' === (string) $state ) {
+			return true;
+		}
+
+		if ( '1' !== (string) $state ) {
+			return false;
+		}
+
+		self::$held_super_admin_write_locks[ $network_id ] = $lock_name;
+		return true;
+	}
+
+	/** End the hold this request took for a whole-list write. Nothing happens for a lock its revocation owns. */
+	private static function release_super_admin_write_lock( int $network_id ): void {
+		global $wpdb;
+
+		if ( ! isset( self::$held_super_admin_write_locks[ $network_id ] ) ) {
+			return;
+		}
+
+		$lock_name = self::$held_super_admin_write_locks[ $network_id ];
+		unset( self::$held_super_admin_write_locks[ $network_id ] );
+
+		$released = self::read_revocation_lock( $wpdb->prepare(
+			"SELECT IF( IS_USED_LOCK(%s) = CONNECTION_ID(), RELEASE_LOCK(%s), 0 ), COUNT(*) FROM $wpdb->sitemeta WHERE 1 = 0",
+			$lock_name,
+			$lock_name
+		) );
+
+		if ( '1' !== (string) $released ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Surface a write that ended without the lock it was validated under.
+			error_log( 'VIP Support: lost the network administrator revocation lock during a whole-list write.' );
+		}
+	}
+
+	/**
+	 * Release every whole-list write lock this request still holds.
+	 *
+	 * Runs on shutdown, in case WordPress never persisted or skipped the write and so fired no
+	 * post-write action.
+	 */
+	public static function release_super_admin_write_locks(): void {
+		foreach ( array_keys( self::$held_super_admin_write_locks ) as $network_id ) {
+			self::release_super_admin_write_lock( (int) $network_id );
+		}
+	}
+
+	/**
+	 * Drop logins that only a stale copy of the list could write back.
+	 *
+	 * WordPress writes the whole list from a copy it read earlier in the request. If a Support
+	 * removal was confirmed in between, that copy would restore the removed login, which can
+	 * outlive the deleted account. A login this request saw stored, that is no longer stored,
+	 * is therefore removed unless WordPress was asked to grant it again after the removal.
+	 * Every other change in the copy is kept.
+	 *
+	 * @param array $value      List to be written.
+	 * @param int   $network_id Network ID.
+	 * @param array $rows       Rows freshly read from the primary.
+	 * @return array The list without restored logins.
+	 */
+	private static function without_restored_logins( array $value, int $network_id, array $rows ) {
+		$restored = array_diff(
+			$value,
+			self::stored_super_admin_logins( $rows ),
+			self::$requested_super_admin_grants[ $network_id ] ?? []
+		);
+		$restored = array_intersect( $restored, self::$seen_super_admin_logins[ $network_id ] ?? [] );
+
+		if ( ! $restored ) {
+			return $value;
+		}
+
+		return array_diff( $value, $restored );
+	}
+
+	/**
+	 * Apply the grant and revocation requests pending for this network to the stored list.
+	 *
+	 * WordPress builds its list from a copy read before this write. Writing that copy would
+	 * undo a change another request made since. A requested grant or revocation changes only
+	 * the logins it names, so the list is the stored one plus and minus those, and the copy
+	 * is dropped. A grant for a login whose Support removal is in progress is refused, so that
+	 * the newer removal wins and the grant cannot outlive the account.
+	 *
+	 * @param array $value      List WordPress meant to write.
+	 * @param int   $network_id Network ID.
+	 * @param array $rows       Rows freshly read from the primary.
+	 * @return array The list to write.
+	 */
+	private static function with_requested_changes( array $value, int $network_id, array $rows ): array {
+		$grants      = self::$requested_super_admin_grants[ $network_id ] ?? [];
+		$revocations = self::$requested_super_admin_revocations[ $network_id ] ?? [];
+		if ( ! $grants && ! $revocations ) {
+			return $value;
+		}
+
+		// WordPress grants from the first stored row, and the login 'admin' when none is stored.
+		$list = $rows ? $rows[0]->admins : [ 'admin' ];
+		foreach ( $grants as $login ) {
+			if ( ! self::support_removal_is_pending( $login ) ) {
+				$list[] = $login;
+			}
+		}
+
+		return array_values( array_unique( array_diff( $list, $revocations ) ) );
+	}
+
+	/** Whether a Support removal has confirmed its revocation of this login and is still deleting the account. */
+	private static function support_removal_is_pending( string $login ): bool {
+		$user = get_user_by( 'login', $login );
+
+		return $user && (bool) get_user_meta( $user->ID, self::SUPER_ADMIN_REMOVAL_META_KEY, true );
+	}
+
+	/**
+	 * Every login the stored lists hold, as WordPress treats them.
+	 *
+	 * WordPress grants the login 'admin' when no list is stored.
+	 */
+	private static function stored_super_admin_logins( array $rows ): array {
+		$stored = [];
+		foreach ( $rows as $row ) {
+			$stored = array_merge( $stored, $row->admins );
+		}
+
+		return $rows ? $stored : [ 'admin' ];
+	}
+
+	/**
+	 * Record the grant WordPress was asked to make.
+	 *
+	 * WordPress decides from its next read of the list whether to write, so that read must
+	 * not come from a copy validated before this request. The write itself is made only by
+	 * the whole-list guard, from the stored list and the changes requested of it.
+	 */
+	public function action_grant_super_admin( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( ! $user ) {
+			return;
+		}
+
+		$network_id = get_current_network_id();
+		self::forget_requested_revocations( [ $user->user_login ], $network_id );
+		self::$requested_super_admin_grants[ $network_id ][] = $user->user_login;
+		self::clear_validated_super_admin_rows( $network_id );
+	}
+
+	/**
+	 * Record the revocation WordPress was asked to make, and end the login's stale-copy grant
+	 * exemption: only a grant asked for after this can write the login back.
+	 */
+	public function action_revoke_super_admin( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( ! $user ) {
+			return;
+		}
+
+		$network_id = get_current_network_id();
+		self::forget_super_admin_grants( [ $user->user_login ], $network_id );
+		self::$requested_super_admin_revocations[ $network_id ][] = $user->user_login;
+		self::clear_validated_super_admin_rows( $network_id );
+	}
+
+	/**
+	 * The exemption ends with the removal, so a stale copy cannot lean on an earlier grant.
+	 *
+	 * WordPress fires this without checking whether the list changed. The list is therefore
+	 * confirmed from `revoked_super_admin`.
+	 */
+	public function action_revoked_super_admin( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( $user ) {
+			self::forget_super_admin_grants( [ $user->user_login ], get_current_network_id() );
+		}
+	}
+
+	/**
+	 * Confirm a grant that WordPress reported, unless its write already made it.
+	 */
+	public function action_granted_super_admin( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( $user ) {
+			self::confirm_reported_change( $user->user_login, true, get_current_network_id() );
+		}
+	}
+
+	/**
+	 * Confirm a revocation that WordPress reported, unless its write already made it.
+	 */
+	public function action_revoked_super_admin_confirmed( $user_id ) {
+		$user = get_userdata( $user_id );
+		if ( $user ) {
+			self::confirm_reported_change( $user->user_login, false, get_current_network_id() );
+		}
+	}
+
+	/**
+	 * Check a change WordPress reported against the primary, unless its write already made it.
+	 *
+	 * WordPress reports a grant or revocation without checking that it wrote the list. A write
+	 * that was dropped, refused, or never issued is not replayed from here: a replay could
+	 * store a grant that a Support removal has revoked since, and the list is left for whoever
+	 * asked for the change to try again. The primary decides whether the change is stored, and
+	 * anything else is reported. A Support removal's own revocation is left to the removal, which
+	 * checks every stored row and reports its result itself.
+	 */
+	private static function confirm_reported_change( string $login, bool $granted, int $network_id ): void {
+		// The request is forgotten either way: it is reported once, here.
+		$pending = $granted
+			? self::forget_super_admin_grants( [ $login ], $network_id )
+			: self::forget_requested_revocations( [ $login ], $network_id );
+		if ( ! $pending ) {
+			return;
+		}
+
+		if ( ! $granted && self::support_removal_is_pending( $login ) ) {
+			return;
+		}
+
+		$rows = self::read_stored_super_admin_rows( $network_id );
+		if ( is_wp_error( $rows ) ) {
+			$error = $rows;
+		} elseif ( self::stored_super_admin_list_agrees( $rows, $login, $granted ) ) {
+			return;
+		} elseif ( $granted && self::support_removal_is_pending( $login ) ) {
+			$error = new WP_Error( 'support-super-admin-write-unconfirmed', 'A Support removal of this login is in progress.' );
+		} else {
+			$error = new WP_Error( 'support-super-admin-write-unconfirmed', 'WordPress did not store the requested change.' );
+		}
+
+		self::report_super_admin_write_failure( $network_id, $error, $login, $granted );
+	}
+
+	/**
+	 * Whether the stored rows reflect the reported grant or revocation.
+	 *
+	 * WordPress grants from the first stored row only, so a grant counts only there. A
+	 * revocation must hold in every row: a login left in any of them can be written back by
+	 * a later whole-list write that reads it.
+	 */
+	private static function stored_super_admin_list_agrees( array $rows, string $login, bool $granted ): bool {
+		if ( $granted ) {
+			// WordPress grants the login 'admin' when no row is stored.
+			return in_array( $login, $rows ? $rows[0]->admins : [ 'admin' ], true );
+		}
+
+		return ! in_array( $login, self::stored_super_admin_logins( $rows ), true );
+	}
+
+	/**
+	 * Surface a grant or revocation that WordPress reported but that is not stored.
+	 *
+	 * WordPress reports the change to its caller regardless, so the failure is logged and
+	 * passed to `vip_support_super_admin_write_failed` for anyone who can act on it.
+	 */
+	private static function report_super_admin_write_failure( int $network_id, WP_Error $error, string $login, bool $granted ): void {
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Surface a reported change that is not stored.
+		error_log( sprintf( 'VIP Support: WordPress reported %s of "%s" for network %d, but it is not stored: %s', $granted ? 'the grant' : 'the revocation', $login, $network_id, $error->get_error_message() ) );
+
+		// WordPress has already told its caller the change was made. The administrator who asked
+		// for it gets a notice on the next screen they see, instead of one that shows success.
+		$admin_id = get_current_user_id();
+		if ( $admin_id ) {
+			update_user_meta( $admin_id, self::SUPER_ADMIN_WRITE_FAILED_META_KEY, [
+				'login'   => $login,
+				'granted' => $granted,
+			] );
+		}
+
+		do_action( 'vip_support_super_admin_write_failed', $network_id, $login, $granted, $error );
+	}
+
+	/**
+	 * Forget the grant requests for these logins.
+	 *
+	 * @return bool Whether a grant of one of them was still pending.
+	 */
+	private static function forget_super_admin_grants( array $logins, int $network_id ): bool {
+		$pending = self::$requested_super_admin_grants[ $network_id ] ?? [];
+		if ( ! array_intersect( $logins, $pending ) ) {
+			return false;
+		}
+
+		self::$requested_super_admin_grants[ $network_id ] = array_values( array_diff( $pending, $logins ) );
+		return true;
+	}
+
+	/**
+	 * Forget the revocation requests for these logins.
+	 *
+	 * @return bool Whether a revocation of one of them was still pending.
+	 */
+	private static function forget_requested_revocations( array $logins, int $network_id ): bool {
+		$pending = self::$requested_super_admin_revocations[ $network_id ] ?? [];
+		if ( ! array_intersect( $logins, $pending ) ) {
+			return false;
+		}
+
+		self::$requested_super_admin_revocations[ $network_id ] = array_values( array_diff( $pending, $logins ) );
+		return true;
+	}
+
+	/** The grant is stored from now on, so its exemption from the stale-copy check ends with the write. */
+	public function action_site_admins_added( $option, $value, $network_id ) {
+		self::finish_super_admin_write( $value, (int) $network_id );
+	}
+
+	public function action_site_admins_updated( $option, $value, $old_value, $network_id ) {
+		self::finish_super_admin_write( $value, (int) $network_id );
+	}
+
+	public function action_site_admins_deleted( $option, $network_id ) {
+		$network_id = (int) $network_id;
+		self::clear_validated_super_admin_rows( $network_id );
+		self::release_super_admin_write_lock( $network_id );
+	}
+
+	private static function finish_super_admin_write( $value, int $network_id ): void {
+		if ( is_array( $value ) ) {
+			// WordPress fires this only after storing the value, so the grants it holds are made.
+			// Its stale-copy exemptions end with the write as well.
+			self::forget_super_admin_grants( $value, $network_id );
+
+			// A revocation it still lacks was refused, and stays pending for the completion report.
+			self::$requested_super_admin_revocations[ $network_id ] = array_values( array_intersect(
+				self::$requested_super_admin_revocations[ $network_id ] ?? [],
+				$value
+			) );
+		}
+
+		self::clear_validated_super_admin_rows( $network_id );
+		self::release_super_admin_write_lock( $network_id );
+	}
+
+	/**
+	 * Read all matching rows directly from the primary, bypassing lockout filters and cache.
+	 *
+	 * Remembers every login seen so that a later write can recognize a stale copy.
+	 *
+	 * @param int $network_id Current network ID.
+	 * @return array|WP_Error Stored rows and their decoded lists, or a read error.
+	 */
+	private static function read_stored_super_admin_rows( int $network_id ) {
+		global $wpdb;
+
+		$rows = self::with_primary_reads( static function () use ( $wpdb, $network_id ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Do not authorize from a cached or replicated list.
+			return $wpdb->get_results( $wpdb->prepare(
+				"SELECT meta_id, meta_value FROM $wpdb->sitemeta WHERE site_id = %d AND meta_key = 'site_admins' ORDER BY meta_id",
+				$network_id
+			) );
+		} );
+
+		if ( $wpdb->last_error || ! is_array( $rows ) ) {
+			return self::revocation_error( 'Could not read the stored network administrator lists.' );
+		}
+
+		foreach ( $rows as $row ) {
+			$row->admins = maybe_unserialize( $row->meta_value );
+			if ( ! is_array( $row->admins ) ) {
+				return self::revocation_error( 'The stored network administrator list is invalid.' );
+			}
+
+			self::$seen_super_admin_logins[ $network_id ] = array_values( array_unique( array_merge(
+				self::$seen_super_admin_logins[ $network_id ] ?? [],
+				$row->admins
+			) ) );
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Persist the revocation only if the stored admin list has not changed.
+	 *
+	 * @param object $row Stored option row.
+	 * @param array  $remaining Logins to keep.
+	 * @param string $lock_name Writer-session lock required for the update.
+	 * @return true|WP_Error Whether the update affected the expected row.
+	 */
+	private static function write_super_admin_revocation( object $row, array $remaining, string $lock_name ) {
+		global $wpdb;
+
+		// update_network_option() is blocked by lockout and cannot condition writes on the stored value.
+		// Compare the original serialized bytes atomically so we don't overwrite concurrent admin changes.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- A conditional write is required to preserve concurrent changes.
+		$updated = $wpdb->query( $wpdb->prepare(
+			"UPDATE $wpdb->sitemeta SET meta_value = %s WHERE meta_id = %d AND BINARY meta_value = %s AND IS_USED_LOCK(%s) = CONNECTION_ID()",
+			maybe_serialize( $remaining ),
+			$row->meta_id,
+			$row->meta_value,
+			$lock_name
+		) );
+
+		return 1 === $updated ? true : self::revocation_error( 'The stored list changed concurrently, the lock was lost, or the update failed.' );
 	}
 
 	/**
@@ -1053,6 +1964,9 @@ class User {
 
 		update_user_meta( $user_id, self::VIP_SUPPORT_USER_META_KEY, time() );
 
+		// The account may be one an earlier removal could not finish.
+		delete_user_meta( $user_id, self::SUPER_ADMIN_REMOVAL_META_KEY );
+
 		self::grant_super_admin_if_allowed( $user );
 
 		return $user_id;
@@ -1088,8 +2002,17 @@ class User {
 			return new WP_Error( 'not-support-user', 'Specified user is not a support user' );
 		}
 
-		// Revoke access before deleting, so the user loses it even if deletion fails part way.
-		revoke_super_admin( $user->ID );
+		// From here until the account is gone, a grant of this login is refused: it would outlive
+		// the account, since revocation has already been confirmed by then.
+		update_user_meta( $user->ID, self::SUPER_ADMIN_REMOVAL_META_KEY, time() );
+
+		// Do not release the login for reuse until network revocation is confirmed.
+		$revoked = self::revoke_support_super_admin( $user );
+		if ( is_wp_error( $revoked ) ) {
+			// The account stays, so a later grant of its login is legitimate again.
+			delete_user_meta( $user->ID, self::SUPER_ADMIN_REMOVAL_META_KEY );
+			return $revoked;
+		}
 
 		foreach ( array_keys( get_blogs_of_user( $user->ID, true ) ) as $site_id ) {
 			// Empty the capabilities instead of deleting them: they are the site membership
@@ -1104,10 +2027,17 @@ class User {
 		require_once ABSPATH . 'wp-admin/includes/user.php';
 
 		if ( is_multisite() ) {
-			return wpmu_delete_user( $user->ID );
+			$deleted = wpmu_delete_user( $user->ID );
+		} else {
+			$deleted = wp_delete_user( $user->ID, null );
 		}
 
-		return wp_delete_user( $user->ID, null );
+		// Deletion removes the marker with the account. A failed deletion leaves one to clear.
+		if ( ! $deleted ) {
+			delete_user_meta( $user->ID, self::SUPER_ADMIN_REMOVAL_META_KEY );
+		}
+
+		return $deleted;
 	}
 
 	/**
